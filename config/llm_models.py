@@ -1,132 +1,165 @@
 """
-LLM model registry — single source of truth for the model picker.
+LLM providers and model discovery — the single place to add a provider.
 
-This drives the provider / model / effort dropdowns on the home page (via
-template context) and the backend model defaults (via explanation/providers.py).
-
-Adding or removing a model
---------------------------
-To make a model available in the picker, add a ``ModelOption`` to
-``ANTHROPIC_MODELS`` or ``OPENAI_MODELS`` below — ``slug`` is the exact provider
-model id. It appears the next time the app is loaded; no other code changes are
-needed. For example, to offer Anthropic's most capable model:
-
-    ModelOption("claude-fable-5", "Claude Fable 5", supports_effort=True)
-
-You can also add slugs *without editing this file* via environment variables
-(comma-separated) — handy for a model a provider ships after this release:
-
-    CHESSLENS_EXTRA_ANTHROPIC_MODELS="claude-fable-5,claude-opus-4-9"
-    CHESSLENS_EXTRA_OPENAI_MODELS="gpt-6,gpt-6-mini"
-
-Provider is inferred from the slug: ids starting with ``claude-`` are Anthropic,
-everything else is OpenAI (matching explanation/providers.py).
-
-Reasoning effort
-----------------
-Models marked ``supports_effort=True`` accept the effort dropdown
-(low / medium / high). For Anthropic that maps to ``output_config.effort``; for
-OpenAI reasoning models to the Responses ``reasoning.effort`` param. Models
-without effort support ignore the setting.
+``PROVIDERS`` drives the backend clients, API validation, key headers and the
+home-page picker. To add a service that speaks the OpenAI Chat Completions or
+Anthropic Messages API, add an entry there (see "Adding an AI provider" in the
+README). Model lists are fetched live from each provider, so new releases appear
+without a code change.
 """
 
 from __future__ import annotations
 
 import os
+import re
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+
+from django.conf import settings
 
 
 @dataclass(frozen=True)
-class ModelOption:
-    slug: str          # exact provider model id sent to the API
-    label: str         # human-friendly name shown in the dropdown
-    supports_effort: bool = False
+class Provider:
+    label: str
+    # Wire format: "openai-chat" (Chat Completions), "anthropic" (Messages), or
+    # "openai-responses" (OpenAI's own Responses API).
+    api: str
+    # Environment variable holding the server's API key.
+    key_env: str
+    # Used when a request names no model, and preselected in the picker unless
+    # preferred_tier matches something.
+    default_model: str
+    # None means the SDK's own default host.
+    base_url: str | None = None
+    key_placeholder: str = ""
+    # Regex a model id must fully match to be offered; None offers everything.
+    model_pattern: str | None = None
+    # Preselect the newest model with this word in its id.
+    preferred_tier: str | None = None
+    # Set False if the API rejects an effort setting.
+    supports_effort: bool = True
 
 
-# --- Anthropic (Claude) ---
-# The DEFAULT is a Sonnet-tier model on purpose: a game review makes one LLM
-# call per key move, so Sonnet is the cost/quality sweet spot for high-volume
-# narration. Pick Opus in the UI for the deepest analysis.
-ANTHROPIC_MODELS: list[ModelOption] = [
-    ModelOption("claude-sonnet-5",   "Claude Sonnet 5",   supports_effort=True),
-    ModelOption("claude-opus-4-8",   "Claude Opus 4.8",   supports_effort=True),
-    ModelOption("claude-opus-4-7",   "Claude Opus 4.7",   supports_effort=True),
-    ModelOption("claude-sonnet-4-6", "Claude Sonnet 4.6", supports_effort=True),
-    ModelOption("claude-haiku-4-5",  "Claude Haiku 4.5"),  # Haiku has no effort control
-]
-
-# --- OpenAI ---
-OPENAI_MODELS: list[ModelOption] = [
-    ModelOption("gpt-5.5",      "GPT-5.5 (reasoning)",  supports_effort=True),
-    ModelOption("gpt-4.1",      "GPT-4.1"),
-    ModelOption("gpt-4.1-mini", "GPT-4.1 Mini"),
-    ModelOption("gpt-4o",       "GPT-4o"),
-    ModelOption("gpt-4o-mini",  "GPT-4o Mini"),
-    ModelOption("o3",           "o3 (reasoning)",       supports_effort=True),
-    ModelOption("o4-mini",      "o4-mini (reasoning)",  supports_effort=True),
-]
-
-# --- Defaults (also drive the backend fallback in explanation/providers.py) ---
+# Keys are ids used in headers (X-<id>-Key) and URLs: lowercase, digits, hyphens.
+PROVIDERS: dict[str, Provider] = {
+    # Mid-tier models are preselected on purpose: a game review makes one LLM
+    # call per key move, so they are the cost/quality sweet spot.
+    "anthropic": Provider(
+        label="Anthropic",
+        api="anthropic",
+        key_env="ANTHROPIC_API_KEY",
+        key_placeholder="sk-ant-api03-…",
+        default_model="claude-sonnet-5-6",
+        preferred_tier="sonnet",
+    ),
+    "openai": Provider(
+        label="OpenAI",
+        api="openai-responses",
+        key_env="OPENAI_API_KEY",
+        key_placeholder="sk-proj-…",
+        default_model="gpt-6.2-sol",
+        preferred_tier="sol",
+        # OpenAI lists every model type with no capability data, so general text
+        # models have to be recognised by name: gpt-<version>[-<tier>].
+        # ponytail: name heuristic, use capabilities if OpenAI ever exposes them.
+        # Pro is excluded for its price and because it rejects low effort.
+        model_pattern=(
+            r"gpt-\d+(\.\d+)?(-(?!(?:audio|codex|cyber|image|instruct|live|oss|pro"
+            r"|realtime|search|transcribe|tts)$)[a-z]+)?"
+        ),
+    ),
+}
 DEFAULT_PROVIDER = "anthropic"
-DEFAULT_ANTHROPIC_MODEL = "claude-sonnet-5"
-DEFAULT_OPENAI_MODEL = "gpt-5.5"
 
-# Reasoning effort — the shared low/medium/high subset both providers accept.
-# (Anthropic also has xhigh/max, but keeping the list provider-agnostic avoids
-# sending an OpenAI model an effort it would reject.)
+RECENT_WINDOW = timedelta(days=183)
+
+# The effort subset both providers accept.
 REASONING_EFFORTS: list[str] = ["low", "medium", "high"]
 DEFAULT_REASONING_EFFORT = "medium"
 
+# Models that reject an effort setting. All are old releases, so this needs no
+# upkeep: anything unrecognised is assumed to support effort.
+_NO_EFFORT = re.compile(
+    r"claude-(\d|instant|haiku-4|sonnet-4[-.](0|5|20)|opus-4[-.](0|1|20))"
+    r"|gpt-[34]|chatgpt-4"
+)
 
-def _extra_models(env_var: str) -> list[ModelOption]:
-    """Parse a comma-separated env override into ModelOptions (label = slug)."""
-    raw = os.environ.get(env_var, "")
-    return [ModelOption(slug, slug) for slug in (s.strip() for s in raw.split(",")) if slug]
-
-
-def anthropic_models() -> list[ModelOption]:
-    return ANTHROPIC_MODELS + _extra_models("CHESSLENS_EXTRA_ANTHROPIC_MODELS")
-
-
-def openai_models() -> list[ModelOption]:
-    return OPENAI_MODELS + _extra_models("CHESSLENS_EXTRA_OPENAI_MODELS")
+_UNDATED = datetime.min.replace(tzinfo=timezone.utc)
 
 
-def openai_reasoning_slugs() -> set[str]:
-    return {m.slug for m in openai_models() if m.supports_effort}
+def supports_effort(model: str) -> bool:
+    """Whether the model reasons and accepts the low/medium/high setting."""
+    # Aggregators prefix ids with the vendor, e.g. "openai/gpt-4o".
+    return not _NO_EFFORT.match(model.rsplit("/", 1)[-1])
 
 
-def anthropic_effort_slugs() -> set[str]:
-    return {m.slug for m in anthropic_models() if m.supports_effort}
+def server_key(provider: str) -> str:
+    """The server's own API key for a provider, or ""."""
+    env = PROVIDERS[provider].key_env
+    return getattr(settings, env, os.environ.get(env, ""))
 
 
-def effort_capable_slugs() -> set[str]:
-    """All model slugs (either provider) that accept the effort dropdown."""
-    return anthropic_effort_slugs() | openai_reasoning_slugs()
+def _created(model) -> datetime:
+    """Release date; _UNDATED for providers that don't report one."""
+    if isinstance(created := getattr(model, "created_at", None), datetime):
+        return created
+    if created := getattr(model, "created", None):
+        return datetime.fromtimestamp(created, timezone.utc)
+    return _UNDATED
+
+
+async def list_recent_models(provider: str, client) -> list[dict]:
+    """Fetch the provider's recent text models, newest first."""
+    spec = PROVIDERS[provider]
+    found = []  # (created, slug, label)
+    async for m in client.models.list():
+        slug = m.id.removeprefix("models/")  # Gemini's resource-name form
+        if spec.model_pattern and not re.fullmatch(spec.model_pattern, slug):
+            continue
+        if getattr(m, "shutdown_date", None):
+            continue
+        label = getattr(m, "display_name", None) or getattr(m, "name", None) or slug
+        found.append((_created(m), slug, label))
+    found.sort(reverse=True)
+
+    # Undated models can't be judged by age, so they stay. If the account has
+    # nothing recent, offer what it does have.
+    cutoff = datetime.now(timezone.utc) - RECENT_WINDOW
+    recent = [f for f in found if f[0] >= cutoff or f[0] == _UNDATED] or found
+    return [
+        {
+            "slug": slug,
+            "label": label,
+            "supports_effort": spec.supports_effort and supports_effort(slug),
+        }
+        for _, slug, label in recent
+    ]
+
+
+def pick_default(provider: str, models: list[dict]) -> str:
+    """Newest of the preferred tier, else the default model, else the newest."""
+    spec = PROVIDERS[provider]
+    slugs = [m["slug"] for m in models]
+    if spec.preferred_tier:
+        for slug in slugs:
+            if spec.preferred_tier in slug.split("-"):
+                return slug
+    if spec.default_model in slugs:
+        return spec.default_model
+    return slugs[0] if slugs else ""
 
 
 def get_ui_config() -> dict:
     """JSON-serialisable config consumed by the home-page model picker."""
-
-    def dump(models: list[ModelOption]) -> list[dict]:
-        return [
-            {"slug": m.slug, "label": m.label, "supports_effort": m.supports_effort}
-            for m in models
-        ]
-
     return {
         "default_provider": DEFAULT_PROVIDER,
         "providers": {
-            "anthropic": {
-                "label": "Anthropic",
-                "default_model": DEFAULT_ANTHROPIC_MODEL,
-                "models": dump(anthropic_models()),
-            },
-            "openai": {
-                "label": "OpenAI",
-                "default_model": DEFAULT_OPENAI_MODEL,
-                "models": dump(openai_models()),
-            },
+            id: {
+                "label": p.label,
+                "key_placeholder": p.key_placeholder,
+                "has_server_key": bool(server_key(id)),
+            }
+            for id, p in PROVIDERS.items()
         },
         "efforts": REASONING_EFFORTS,
         "default_effort": DEFAULT_REASONING_EFFORT,

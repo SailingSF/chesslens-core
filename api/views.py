@@ -4,14 +4,18 @@ REST API views (native async Django views).
 Endpoints:
   POST /api/game-review/       — submit a PGN for analysis (SSE streaming)
   POST /api/position-explorer/ — analyze a single FEN position
+  GET  /api/models/            — recent models from an LLM provider
 """
 
 from __future__ import annotations
 
 import asyncio
 import json
+import logging
 
+import anthropic
 import chess
+import openai
 from django.http import JsonResponse, StreamingHttpResponse
 from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_POST
@@ -29,11 +33,15 @@ from chess_engine.service import get_engine_service
 from chesscom import storage as chesscom_storage
 from chesscom.client import ChessComError, PlayerNotFoundError, RateLimitedError
 from chesscom.importer import GameImporter
+from config.llm_models import PROVIDERS, list_recent_models, pick_default, server_key
 from explanation.chat import get_chat_agent
 from explanation.generator import get_explainer
 from explanation.prompts import build_chat_system_prompt, format_position_context
 from explanation.providers import make_llm_config
 from game.analyzer import GameAnalyzer
+
+
+logger = logging.getLogger(__name__)
 
 
 def _engine_defaults():
@@ -63,18 +71,14 @@ def _build_llm_config(request, data: dict):
     model = data.get("llm_model") or getattr(request, "llm_model", None)
     reasoning = data.get("llm_reasoning_effort") or getattr(request, "llm_reasoning_effort", None)
 
-    # Pick the correct API key based on the resolved provider
-    if provider == "openai" or (model and not model.startswith("claude-")):
-        api_key = getattr(request, "openai_api_key", None)
-    else:
-        api_key = getattr(request, "anthropic_api_key", None)
-
-    return make_llm_config(
+    config = make_llm_config(
         provider=provider,
         model=model or None,
-        api_key=api_key,
         reasoning_effort=reasoning or None,
     )
+    # Only ever the resolved provider's own key.
+    config.api_key = getattr(request, f"{config.provider}_api_key", None)
+    return config
 
 
 def _parse_json_body(request):
@@ -111,6 +115,35 @@ async def engines_list(request):
         "engines": engines,
         "default_id": engine.default_engine_id(),
     })
+
+
+async def models_list(request):
+    """
+    List a provider's recent models, fetched live with the caller's API key
+    (X-<provider>-Key) or the server's.
+
+    Query: ?provider=<id from config.llm_models.PROVIDERS>
+    Response: {"models": [{"slug", "label", "supports_effort"}, ...], "default_model": "..."}
+    """
+    provider = request.GET.get("provider", "")
+    if provider not in PROVIDERS:
+        return _error_response("Unknown provider")
+    label = PROVIDERS[provider].label
+
+    api_key = getattr(request, f"{provider}_api_key", None)
+    if not api_key and not server_key(provider):
+        return _error_response(f"Add your {label} API key to load its models.")
+
+    client = get_explainer().get_client(provider, api_key).with_options(timeout=15)
+    try:
+        models = await list_recent_models(provider, client)
+    except (anthropic.AuthenticationError, openai.AuthenticationError):
+        return _error_response(f"{label} rejected this API key.", status=401)
+    except (anthropic.APIError, openai.APIError) as exc:
+        logger.warning("Listing %s models failed: %s", provider, exc)
+        return _error_response(f"Couldn't load models from {label}. Check your API key.", status=502)
+
+    return JsonResponse({"models": models, "default_model": pick_default(provider, models)})
 
 
 @csrf_exempt

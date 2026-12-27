@@ -6,8 +6,8 @@ explanation/prompts), so the model starts the conversation already knowing
 everything the one-shot analysis produced. During a turn the model may call the
 `analyze_position` tool to run Stockfish on any variation before answering.
 
-The agentic loop is implemented once per provider (Anthropic Messages tool-use
-and OpenAI Responses function-calling); both share one tool executor. Tool-call
+The agentic loop is implemented once per wire format (Anthropic Messages, OpenAI
+Responses, OpenAI Chat Completions); all share one tool executor. Tool-call
 round-trips live entirely inside a single request — the caller only ever sees
 plain text turns, keeping the API stateless.
 """
@@ -24,7 +24,7 @@ import chess
 from analysis.context import ContextAssembler, format_candidates
 from explanation.generator import ExplanationGenerator, get_explainer
 from explanation.prompts import analyze_position_tool, format_position_context
-from explanation.providers import ANTHROPIC_EFFORT_MODELS, LLMConfig
+from explanation.providers import LLMConfig
 from explanation.retry import retry_overloaded
 
 logger = logging.getLogger(__name__)
@@ -75,16 +75,15 @@ class ChatAgent:
     ) -> ChatResult:
         """Run one chat turn. `conversation` is the visible thread of plain
         {role, content} messages ending with the user's new question."""
-        if llm_config.is_openai:
-            client = self._explainer.get_openai_client(llm_config.api_key)
-            return await self._run_openai_loop(
-                client, llm_config.model, system, conversation,
-                llm_config.reasoning_effort, engine_defaults,
-            )
-        client = self._explainer.get_anthropic_client(llm_config.api_key)
-        return await self._run_anthropic_loop(
-            client, llm_config.model, system, conversation,
-            llm_config.reasoning_effort, engine_defaults,
+        loop = {
+            "anthropic": self._run_anthropic_loop,
+            "openai-responses": self._run_openai_loop,
+            "openai-chat": self._run_openai_chat_loop,
+        }[llm_config.api]
+        client = self._explainer.get_client(llm_config.provider, llm_config.api_key)
+        effort = llm_config.reasoning_effort if llm_config.supports_effort else None
+        return await loop(
+            client, llm_config.model, system, conversation, effort, engine_defaults,
         )
 
     # ------------------------------------------------------------------
@@ -122,12 +121,7 @@ class ChatAgent:
         }]
         convo = list(messages)
         tool_calls: list[dict] = []
-        # Reasoning effort only for models that accept output_config.effort.
-        effort_kwargs = (
-            {"output_config": {"effort": effort}}
-            if effort and model in ANTHROPIC_EFFORT_MODELS
-            else {}
-        )
+        effort_kwargs = {"output_config": {"effort": effort}} if effort else {}
 
         for _ in range(MAX_TOOL_ITERATIONS):
             message = await retry_overloaded(
@@ -210,6 +204,59 @@ class ChatAgent:
             model=model, input=input_items, max_output_tokens=MAX_TOKENS,
         )
         return ChatResult(reply=_openai_text(response), tool_calls=tool_calls)
+
+    # ------------------------------------------------------------------
+    # OpenAI-compatible loop (Chat Completions function-calling)
+    # ------------------------------------------------------------------
+
+    async def _run_openai_chat_loop(
+        self, client, model, system, messages, reasoning, engine_defaults,
+    ) -> ChatResult:
+        tool = analyze_position_tool()
+        tools = [{
+            "type": "function",
+            "function": {
+                "name": tool["name"],
+                "description": tool["description"],
+                "parameters": tool["input_schema"],
+            },
+        }]
+        convo: list[dict] = [{"role": "system", "content": system}]
+        convo += [{"role": m["role"], "content": m["content"]} for m in messages]
+        tool_calls: list[dict] = []
+        effort_kwargs = {"reasoning_effort": reasoning} if reasoning else {}
+
+        for i in range(MAX_TOOL_ITERATIONS + 1):
+            response = await client.chat.completions.create(
+                model=model, messages=convo, tools=tools, max_tokens=MAX_TOKENS,
+                # Tool budget exhausted — force a final text answer.
+                tool_choice="auto" if i < MAX_TOOL_ITERATIONS else "none",
+                **effort_kwargs,
+            )
+            # Some providers report a failure as HTTP 200 with no choices.
+            if not response.choices:
+                raise RuntimeError(f"{model} returned no reply: {getattr(response, 'error', None)}")
+            choice = response.choices[0]
+            if not choice.message.tool_calls or i == MAX_TOOL_ITERATIONS:
+                break
+
+            # Echo the whole message: providers attach extra fields that must come
+            # back with the tool results (Gemini thought signatures, OpenRouter
+            # reasoning_details).
+            convo.append(choice.message.model_dump(exclude_none=True))
+            for call in choice.message.tool_calls:
+                try:
+                    args = json.loads(call.function.arguments or "{}")
+                    out = await self._execute_tool(call.function.name, args, engine_defaults)
+                except json.JSONDecodeError:
+                    args, out = {}, "Invalid tool arguments: not valid JSON."
+                tool_calls.append({"tool": call.function.name, "fen": args.get("fen")})
+                convo.append({"role": "tool", "tool_call_id": call.id, "content": out})
+
+        text = (choice.message.content or "").strip()
+        return ChatResult(
+            reply=_require_text(text, choice.finish_reason), tool_calls=tool_calls,
+        )
 
 
 def _anthropic_text(message) -> str:

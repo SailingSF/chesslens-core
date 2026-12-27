@@ -16,11 +16,8 @@ from explanation.chat import ChatAgent
 from explanation.providers import LLMConfig
 
 
-def _make_agent(fake_client, *, openai=False):
-    if openai:
-        explainer = SimpleNamespace(get_openai_client=lambda key: fake_client)
-    else:
-        explainer = SimpleNamespace(get_anthropic_client=lambda key: fake_client)
+def _make_agent(fake_client):
+    explainer = SimpleNamespace(get_client=lambda provider, key: fake_client)
     agent = ChatAgent(engine=None, assembler=None, explainer=explainer)
     agent._execute_tool = AsyncMock(return_value="ENGINE OUTPUT")
     return agent
@@ -122,7 +119,7 @@ def test_openai_loop_executes_tool_then_answers():
         SimpleNamespace(output=[fn_call], output_text=""),
         SimpleNamespace(output=[], output_text="The position is winning."),
     ])
-    agent = _make_agent(client, openai=True)
+    agent = _make_agent(client)
     cfg = LLMConfig(model="gpt-4.1", api_key=None)
 
     result = asyncio.run(agent.run(

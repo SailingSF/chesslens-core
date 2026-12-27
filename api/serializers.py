@@ -1,7 +1,9 @@
 from rest_framework import serializers
 
+from config.llm_models import PROVIDERS
+
 SKILL_LEVELS = ["beginner", "intermediate", "advanced"]
-LLM_PROVIDERS = ["anthropic", "openai"]
+LLM_PROVIDERS = list(PROVIDERS)
 REASONING_EFFORTS = ["low", "medium", "high"]
 
 
