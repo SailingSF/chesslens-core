@@ -84,18 +84,14 @@ class ClassificationConfig:
     best_non_top_excellent_min_cp_loss: int = 5
 
     # --- Brilliant detection ---
+    # Tuned on 74 chess.com brilliants in 792 games (SF16.1, 1M nodes). What
+    # counts as a sacrifice is decided by special_moves.is_piece_sacrifice.
     brilliant_ep_tolerance: float = 0.02     # how close to best move
-    brilliant_min_win_pct_after: float = 0.35
-    brilliant_max_win_pct_before: float = 0.85
-    brilliant_decisive_win_pct: float = 0.60  # sacrifice must lead to this or mate
-    brilliant_pv_depth_check: int = 6         # half-moves to check material recovery
-    brilliant_min_material_sacrifice: int = 5  # rook value (default)
-    brilliant_low_elo_material_sacrifice: int = 3  # minor piece (for Elo < 1200)
-    brilliant_low_elo_threshold: int = 1200
-    # At lower Elo, chess.com is a bit more permissive about awarding "brilliant"
-    # in already-good positions, but still not in completely won ones.
-    brilliant_low_elo_max_win_pct_before: float = 0.9
-    brilliant_low_elo_max_win_pct_threshold: int = 1500
+    brilliant_max_rank: int = 2              # must be one of the engine's top moves
+    brilliant_min_win_pct_after: float = 0.50  # not worse off afterwards
+    # The best other move must not be "completely winning". In centipawns, not
+    # win probability, so it means the same at every Elo.
+    brilliant_max_alternative_cp: int = 450
 
     # --- Great move detection ---
     great_ep_tolerance: float = 0.02

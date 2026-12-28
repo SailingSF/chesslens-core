@@ -101,6 +101,9 @@ These are safe to call from async views.
 
 ## Important Patterns
 
+### Brilliant moves
+`detect_brilliant` follows chess.com's definition: a best or nearly best move that sacrifices a piece, isn't worse for the player afterwards, and without which they weren't already winning. `is_piece_sacrifice` decides what a sacrifice is from the board alone. The played move never loses the mover's own material by itself, so look at what the opponent can take next, not at material before and after the move.
+
 ### White POV inside, player POV outside
 The engine, classifier and `AssembledContext` keep cp, mate and win probability in white's POV; use `mate_for_side` / `_white_pov_to_side_win_pct` to read them for a side. `api/views.py` converts to the player's side in responses, and prompts say whose advantage it is. `player_color` defaults to white for game review and to the side to move for the explorer and chat.
 

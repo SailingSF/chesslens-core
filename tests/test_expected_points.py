@@ -25,10 +25,10 @@ from analysis.expected_points import (
 from chess_engine.service import PVEndEval
 from analysis.special_moves import (
     _material_balance,
-    _pv_has_checkmate,
     detect_brilliant,
     detect_great,
     detect_miss,
+    is_piece_sacrifice,
 )
 from tests._engine_result_helpers import make_result, make_result_with_wdl
 from chess_engine.service import CandidateMove, EngineResult
@@ -258,107 +258,135 @@ class TestEPContextAware:
 # Special Moves — Brilliant
 # ===========================================================================
 
+def _mirror(move: chess.Move) -> chess.Move:
+    return chess.Move(
+        chess.square_mirror(move.from_square), chess.square_mirror(move.to_square), move.promotion,
+    )
+
+
+class TestPieceSacrifice:
+    """`is_piece_sacrifice` on positions from real games chess.com has reviewed."""
+
+    @pytest.mark.parametrize("fen,san", [
+        pytest.param("r2qkb1r/pp2pppp/2p2n2/8/2BP2b1/2N2N2/PPP3PP/R2QK2R w KQkq - 0 9", "Bxf7+",
+                     id="takes a pawn with a bishop"),
+        pytest.param("r4rk1/pb3pp1/1p2p2p/3qN2n/3P2Q1/3B4/PP3PPP/3R1RK1 b - - 3 18", "Nf4",
+                     id="moves a knight to an attacked square"),
+        pytest.param("2rq1rk1/3b2bR/3pp1p1/1p2P3/8/1pN2P2/PPPQ2P1/2K4R w - - 0 20", "Rxg7+",
+                     id="gives a rook for a bishop"),
+        pytest.param("5r1k/pp4p1/8/2Pp4/4p1b1/2P2qP1/PPQR1P1P/R5K1 w - - 0 33", "Qd1",
+                     id="offers the queen"),
+        pytest.param("4rk1r/ppq1n1pp/2nbppb1/3pN3/3P1PP1/2PB4/PP1NQB1P/2R2RK1 w - - 0 16", "Bg3",
+                     id="ignores the threat to another piece"),
+    ])
+    def test_sacrifice(self, fen, san):
+        board = chess.Board(fen)
+        move = board.parse_san(san)
+        assert is_piece_sacrifice(board, move) is True
+        assert is_piece_sacrifice(board.mirror(), _mirror(move)) is True
+
+    @pytest.mark.parametrize("fen,san", [
+        pytest.param(chess.STARTING_FEN, "e4", id="nothing offered"),
+        pytest.param("2k4r/p2r1p2/bp1p3p/2p1p1b1/2P1P1Q1/3P4/PP1N1PPP/2R2RK1 w - - 1 20", "Nf3",
+                     id="rook loosened as a side effect"),
+        pytest.param("8/2R3pp/5pk1/8/P7/7P/1rpK2P1/8 b - - 1 41", "c1=Q+",
+                     id="wins the value straight back"),
+        pytest.param("2kr2n1/1p6/p1q1ppb1/3Nn3/4P3/P1R3BR/1PP3P1/2K2B2 b - - 1 25", "exd5",
+                     id="queen was lost anyway"),
+        pytest.param("rnbqkbnr/ppp1pppp/8/3p4/4P3/8/PPPP1PPP/RNBQKBNR w KQkq - 0 2", "exd5",
+                     id="only a pawn"),
+    ])
+    def test_not_a_sacrifice(self, fen, san):
+        board = chess.Board(fen)
+        move = board.parse_san(san)
+        assert is_piece_sacrifice(board, move) is False
+        assert is_piece_sacrifice(board.mirror(), _mirror(move)) is False
+
+    def test_leaving_the_same_piece_again_is_not_a_new_sacrifice(self):
+        """chess.com calls hxg6 brilliant for ignoring the threat to the b3 bishop,
+        and e5 merely best: Black has just declined to take it."""
+        board = chess.Board("2rq1rk1/3bpp1p/3p1bp1/1p5P/p3P3/1BN2P2/PPPQ2P1/2KR3R w - - 0 16")
+        assert is_piece_sacrifice(board, board.parse_san("hxg6")) is True
+        board.push_san("hxg6")
+        board.push_san("e6")
+        assert is_piece_sacrifice(board, board.parse_san("e5")) is False
+
+
 class TestBrilliantDetection:
-    """Rules of `detect_brilliant` in isolation.
+    """The conditions `detect_brilliant` puts on a genuine sacrifice."""
 
-    `AFTER` removes the queen by hand, because that is the only input the
-    detector accepts as a sacrifice. No legal move produces it: see
-    `test_real_queen_sacrifice_is_brilliant`.
-    """
-
-    BEFORE = chess.Board("6k1/5ppp/8/8/8/3Q4/5PPP/6K1 w - - 0 1")
-    AFTER = chess.Board("6k1/5ppp/8/8/8/8/5PPP/6K1 b - - 0 1")
+    BOARD = chess.Board("r2qkb1r/pp2pppp/2p2n2/8/2BP2b1/2N2N2/PPP3PP/R2QK2R w KQkq - 0 9")
 
     def _detect(self, **overrides):
+        board = overrides.get("board", self.BOARD)
+        other = next(iter(board.legal_moves))
+        alt_cp, alt_mate = overrides.pop("alternative", (50, None))
         args = dict(
-            board_before=self.BEFORE, board_after=self.AFTER,
-            move=chess.Move.from_uci("d3d8"), ep_loss=0.0,
-            win_pct_before=0.55, win_pct_after=0.70,
-            played_pv=[], played_mate_in=None, side=chess.WHITE, elo=1500,
+            board=board, move=self.BOARD.parse_san("Bxf7+"), ep_loss=0.0, win_pct_after=0.60,
+            rank=1, played_mate_in=None,
+            alternative=CandidateMove(move=other, score_cp=alt_cp, mate_in=alt_mate, pv=[other]),
         )
         return detect_brilliant(**{**args, **overrides})
 
-    def test_decisive_queen_sacrifice(self):
-        assert self._detect() is True
-
-    @pytest.mark.parametrize("overrides", [
-        pytest.param({"board_after": BEFORE}, id="nothing sacrificed"),
-        pytest.param({"ep_loss": 0.05}, id="not the best move"),
-        pytest.param({"win_pct_before": 0.95}, id="already winning"),
-        pytest.param({"win_pct_after": 0.55}, id="not decisive"),
-        pytest.param({"win_pct_after": 0.30, "played_mate_in": 3}, id="losing afterwards"),
+    @pytest.mark.parametrize("overrides,expected", [
+        pytest.param({}, True, id="sound sacrifice"),
+        pytest.param({"move": chess.Move.from_uci("e1g1")}, False, id="no sacrifice"),
+        pytest.param({"ep_loss": 0.03}, False, id="not nearly best"),
+        pytest.param({"rank": 2}, True, id="second choice"),
+        pytest.param({"rank": 3}, False, id="third choice"),
+        pytest.param({"win_pct_after": 0.45}, False, id="worse afterwards"),
+        pytest.param({"alternative": (460, None)}, False, id="winning without it"),
+        pytest.param({"alternative": (460, None), "played_mate_in": 4}, True, id="but it mates"),
+        pytest.param({"alternative": (None, 6), "played_mate_in": 4}, False, id="both mate"),
+        pytest.param({"alternative": (None, -3)}, True, id="everything else gets mated"),
     ])
-    def test_rejected(self, overrides):
-        assert self._detect(**overrides) is False
+    def test_conditions(self, overrides, expected):
+        assert self._detect(**overrides) is expected
 
-    def test_mate_counts_as_decisive(self):
-        assert self._detect(win_pct_after=0.55, played_mate_in=3) is True
+    def test_scores_are_read_from_blacks_side(self):
+        black = dict(board=self.BOARD.mirror(), move=chess.Move.from_uci("c5f2"))
+        assert self._detect(**black, win_pct_after=0.40, alternative=(-50, None)) is True
+        assert self._detect(**black, win_pct_after=0.60, alternative=(-50, None)) is False
+        assert self._detect(**black, win_pct_after=0.40, alternative=(-460, None)) is False
+        assert self._detect(
+            **black, win_pct_after=0.0, alternative=(-460, None), played_mate_in=-4,
+        ) is True
 
-    def test_rejected_when_material_is_recovered(self):
-        """Black takes a knight too, but promoting next move wins it all back."""
-        boards = dict(
-            board_before=chess.Board("2r3k1/P4ppp/8/8/8/3Q4/2N2PPP/6K1 w - - 0 1"),
-            board_after=chess.Board("2r3k1/P4ppp/8/8/8/8/2N2PPP/6K1 b - - 0 1"),
-        )
-        capture, promotion = chess.Move.from_uci("c8c2"), chess.Move.from_uci("a7a8q")
-        assert self._detect(**boards, played_pv=[capture]) is True
-        assert self._detect(**boards, played_pv=[capture, promotion]) is False
-
-    def test_minor_piece_sacrifice_counts_only_at_low_elo(self):
-        before = chess.Board("6k1/5ppp/8/8/8/3N4/5PPP/6K1 w - - 0 1")
-        assert self._detect(board_before=before, elo=1000) is True
-        assert self._detect(board_before=before, elo=1500) is False
-
-    def test_respects_configured_low_elo_win_before_cap(self):
-        config = ClassificationConfig(brilliant_low_elo_max_win_pct_before=0.80)
-        assert self._detect(win_pct_before=0.85, elo=1400) is True
-        assert self._detect(win_pct_before=0.85, elo=1400, config=config) is False
-
-    def test_normalizes_black_pov(self):
-        """Win probabilities arrive in white's POV; Black's chances are the inverse."""
-        black = dict(
-            board_before=self.BEFORE.mirror(), board_after=self.AFTER.mirror(),
-            side=chess.BLACK,
-        )
-        assert self._detect(**black, win_pct_before=0.45, win_pct_after=0.30) is True
-        assert self._detect(**black, win_pct_before=0.45, win_pct_after=0.70) is False
-        # Not decisive on points, so the mate has to be Black's.
-        close = dict(**black, win_pct_before=0.45, win_pct_after=0.45)
-        assert self._detect(**close, played_mate_in=-3) is True
-        assert self._detect(**close, played_mate_in=3) is False
-
-    @pytest.mark.xfail(strict=True, reason=(
-        "Known bug: detect_brilliant compares the mover's own material before and "
-        "after their own move, which never drops, so no real move is ever brilliant"
-    ))
-    def test_real_queen_sacrifice_is_brilliant(self):
-        board = chess.Board("6k1/5ppp/8/8/8/3Q4/5PPP/6K1 w - - 0 1")
-        sac = board.parse_san("Qxh7+")
-        pv = [sac, chess.Move.from_uci("g8h7")]
-        result = EngineResult(fen=board.fen(), depth=20, candidates=[
-            CandidateMove(move=sac, score_cp=250, mate_in=None, pv=pv),
-        ])
-        assert ContextAssembler().assemble(board, result, sac).cp_loss_label == "brilliant"
+    def test_config_thresholds_are_used(self):
+        strict = ClassificationConfig(brilliant_max_alternative_cp=40)
+        assert self._detect(config=strict) is False
 
 
-class TestPVCheckmate:
-    def test_detects_mate_in_pv(self):
-        """Walking PV should find checkmate position."""
-        # Fool's mate scenario: 1.f3 e5 2.g4 Qh4#
-        board = chess.Board()
-        pv = [
-            chess.Move.from_uci("f2f3"),
-            chess.Move.from_uci("e7e5"),
-            chess.Move.from_uci("g2g4"),
-            chess.Move.from_uci("d8h4"),
-        ]
-        assert _pv_has_checkmate(board, pv) is True
+@pytest.mark.parametrize("fen,elo,scores", [
+    # Positions and SF16.1 1M-node scores (white-POV) of moves chess.com calls brilliant.
+    ("2rq1rk1/3b2bR/3pp1p1/1p2P3/8/1pN2P2/PPPQ2P1/2K4R w - - 0 20", 2351,
+     [("Rxg7+", None, 7), ("Rh8+", 0, None), ("axb3", -33, None)]),
+    ("4rk1r/ppq1n1pp/2nbppb1/3pN3/3P1PP1/2PB4/PP1NQB1P/2R2RK1 w - - 0 16", 2043,
+     [("Bg3", 47, None), ("Rce1", 41, None), ("Bxg6", 28, None)]),
+    ("r1b2rk1/p2n1ppp/2p1p3/bp1pP3/3P2nq/PBN3NP/1PP2PP1/R1BQK2R b KQ - 0 12", 1184,
+     [("Nxf2", -220, None), ("Ngxe5", -105, None), ("Nh6", -32, None)]),
+])
+def test_real_sacrifices_are_labelled_brilliant(fen, elo, scores):
+    board = chess.Board(fen)
+    candidates = []
+    for san, cp, mate in scores:
+        move = board.parse_san(san)
+        candidates.append(CandidateMove(move=move, score_cp=cp, mate_in=mate, pv=[move]))
+    result = EngineResult(fen=fen, depth=20, candidates=candidates)
 
-    def test_no_mate_in_pv(self):
-        """Standard opening moves should not have checkmate."""
-        board = chess.Board()
-        pv = [chess.Move.from_uci("e2e4"), chess.Move.from_uci("e7e5")]
-        assert _pv_has_checkmate(board, pv) is False
+    context = ContextAssembler().assemble(board, result, candidates[0].move, player_elo=elo)
+    assert context.cp_loss_label == "brilliant"
+
+
+def test_real_queen_sacrifice_is_brilliant():
+    """Made-up score: the move is legal, so the material is still on the board after it."""
+    board = chess.Board("6k1/5ppp/8/8/8/3Q4/5PPP/6K1 w - - 0 1")
+    sac = board.parse_san("Qxh7+")
+    pv = [sac, chess.Move.from_uci("g8h7")]
+    result = EngineResult(fen=board.fen(), depth=20, candidates=[
+        CandidateMove(move=sac, score_cp=250, mate_in=None, pv=pv),
+    ])
+    assert ContextAssembler().assemble(board, result, sac).cp_loss_label == "brilliant"
 
 
 # ===========================================================================

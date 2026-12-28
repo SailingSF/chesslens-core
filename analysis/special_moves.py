@@ -4,7 +4,7 @@ Special move detection — Brilliant (!!), Great (!), and Miss.
 These classifications use logic beyond EP thresholds. They are evaluated after
 the base EP classification and can override it.
 
-- Brilliant: queen/rook sacrifice that is the best move, leading to decisive advantage
+- Brilliant: a sound piece sacrifice the player wasn't already winning without
 - Great: turning move (losing→equal), seizing move (equal→winning), or only move
 - Miss: player failed to capitalize on opponent's mistake
 """
@@ -105,82 +105,103 @@ def _static_exchange_eval(
     return gains[0]
 
 
-def _is_heavy_piece_sacrifice(
-    board_before: chess.Board,
-    board_after: chess.Board,
-    move: chess.Move,
-    side: chess.Color,
-    elo: Optional[int],
-    config: ClassificationConfig,
-) -> bool:
+def _exchange_gain(board: chess.Board, square: chess.Square) -> int:
+    """Pawns the side to move nets by starting a capture sequence on `square`,
+    or 0 if it shouldn't. Only legal captures, so pins and checks count."""
+    captures = list(board.generate_legal_captures(to_mask=chess.BB_SQUARES[square]))
+    target = board.piece_type_at(square)
+    if not captures or target is None:
+        return 0
+
+    def cost(capture: chess.Move) -> tuple[int, int]:
+        attacker = board.piece_type_at(capture.from_square)
+        # The king captures last; a promoting pawn should become a queen.
+        return PIECE_VALUES[attacker] or 99, -PIECE_VALUES.get(capture.promotion, 0)
+
+    capture = min(captures, key=cost)
+    gain = PIECE_VALUES[target] + _promotion_gain(capture)
+    after = board.copy(stack=False)
+    after.push(capture)
+    return max(0, gain - _exchange_gain(after, square))
+
+
+def _promotion_gain(move: chess.Move) -> int:
+    return PIECE_VALUES[move.promotion] - PIECE_VALUES[chess.PAWN] if move.promotion else 0
+
+
+def _value_won(board: chess.Board, move: chess.Move) -> int:
+    """Material the move itself takes or promotes."""
+    captured = PIECE_VALUES.get(board.piece_type_at(move.to_square), 0)
+    if board.is_en_passant(move):
+        captured = PIECE_VALUES[chess.PAWN]
+    elif board.is_castling(move):
+        captured = 0
+    return captured + _promotion_gain(move)
+
+
+def _loose_pieces(board: chess.Board) -> dict[chess.Square, int]:
+    """Pieces (not pawns) the side to move can win, and what each capture nets."""
+    owner = not board.turn
+    pieces = board.occupied_co[owner] & ~board.pawns & ~board.kings
+    gains = {square: _exchange_gain(board, square) for square in chess.SquareSet(pieces)}
+    return {square: gain for square, gain in gains.items() if gain > 0}
+
+
+def is_piece_sacrifice(board: chess.Board, move: chess.Move) -> bool:
     """
-    Determine if the move constitutes a heavy piece sacrifice.
+    True if `move` deliberately offers the opponent a knight or better.
 
-    At Elo < 1200, minor piece sacrifices (3+ points) also qualify.
-    At all other Elo levels, the sacrifice must cost at least 5 points (rook value).
-    Recaptures of equal or greater value are excluded.
+    The offer is either the piece that moves, or another piece the opponent has
+    just attacked and the player leaves there. Not a sacrifice:
+      - a piece that becomes loose as a side effect of moving another one
+      - a piece the opponent already declined to take last move
+      - a trade: after the capture, the player's best reply wins the value back
+      - a piece that was lost whatever the player did
     """
-    mat_before = _material_balance(board_before, side)
-    mat_after = _material_balance(board_after, side)
-    mat_delta = mat_before - mat_after  # positive = lost material
-
-    if elo is not None and elo < config.brilliant_low_elo_threshold:
-        min_sacrifice = config.brilliant_low_elo_material_sacrifice
-    else:
-        min_sacrifice = config.brilliant_min_material_sacrifice
-
-    if mat_delta < min_sacrifice:
+    after = board.copy(stack=False)
+    after.push(move)
+    loose = _loose_pieces(after)
+    if not loose:
         return False
 
-    # Exclude recaptures: if we captured a piece worth >= what we lost, it's a trade
-    if board_before.is_capture(move):
-        captured_piece = board_before.piece_at(move.to_square)
-        if captured_piece:
-            captured_value = PIECE_VALUES.get(captured_piece.piece_type, 0)
-            if captured_value >= mat_delta:
-                return False
+    offered = {move.to_square} & loose.keys()
+    left = loose.keys() - offered
+    if left and not board.is_check():
+        passed = board.copy(stack=False)
+        passed.push(chess.Move.null())
+        left &= _loose_pieces(passed).keys()
+        if left and board.move_stack:
+            previous = board.copy(stack=1)
+            previous.pop()
+            left -= _loose_pieces(previous).keys()
+        offered |= left
 
-    return True
+    won = _value_won(board, move)
+    if not any(_net_cost(after, square) > won for square in offered):
+        return False
 
-
-def _material_recovered_in_pv(
-    board: chess.Board,
-    pv: list[chess.Move],
-    side: chess.Color,
-    depth: int = 6,
-) -> bool:
-    """
-    Check if sacrificed material is recovered within `depth` half-moves of the PV.
-    If so, it's a tactical exchange, not a lasting sacrifice.
-    """
-    initial_balance = _material_balance(board, side)
-    temp = board.copy()
-    for move in pv[:depth]:
-        try:
-            temp.push(move)
-        except Exception:
-            break
-        if _material_balance(temp, side) >= initial_balance:
+    # Could every piece have been kept safe instead?
+    for alternative in board.legal_moves:
+        reply = board.copy(stack=False)
+        reply.push(alternative)
+        if max(_loose_pieces(reply).values(), default=0) <= _value_won(board, alternative):
             return True
     return False
 
 
-def _pv_has_checkmate(board: chess.Board, pv: list[chess.Move], max_depth: int = 6) -> bool:
-    """
-    Walk the PV and check if any resulting position is checkmate.
-
-    We check a few positions deep into the PV to catch mates that arise
-    from the sacrifice, even if the player doesn't play perfectly thereafter.
-    """
-    temp = board.copy()
-    for move in pv[:max_depth]:
-        try:
-            temp.push(move)
-        except Exception:
-            break
-        if temp.is_checkmate():
-            return True
-    return False
+def _net_cost(board: chess.Board, square: chess.Square) -> int:
+    """What losing the piece on `square` costs its owner after their best single
+    winning reply anywhere on the board, if the opponent captures as well as possible."""
+    value = PIECE_VALUES[board.piece_type_at(square)]
+    costs = []
+    for capture in board.generate_legal_captures(to_mask=chess.BB_SQUARES[square]):
+        after = board.copy(stack=False)
+        after.push(capture)
+        targets = after.occupied_co[not after.turn] & ~after.kings
+        costs.append(value - max(
+            (_exchange_gain(after, target) for target in chess.SquareSet(targets)), default=0,
+        ))
+    return max(costs, default=0)
 
 
 def mate_for_side(mate_in: Optional[int], side: Optional[chess.Color]) -> int:
@@ -264,64 +285,54 @@ def is_concrete_blunder(
 
 
 def detect_brilliant(
-    board_before: chess.Board,
-    board_after: chess.Board,
+    board: chess.Board,
     move: chess.Move,
     ep_loss: float,
-    win_pct_before: float,
     win_pct_after: float,
-    played_pv: list[chess.Move],
+    rank: Optional[int],
     played_mate_in: Optional[int],
-    side: chess.Color,
-    elo: Optional[int] = None,
+    alternative: Optional[CandidateMove],
     config: Optional[ClassificationConfig] = None,
 ) -> bool:
     """
     Returns True if the move qualifies as Brilliant (!!).
 
-    Brilliant = queen or rook sacrifice that is the best move, in a non-winning
-    position, leading to a decisive advantage or mate, with material not recovered
-    in the near-term PV.
+    Follows chess.com's published definition: the best or nearly best move, that
+    sacrifices a piece, doesn't leave the player in a bad position, and without
+    which they would not have been completely winning anyway.
+
+    `alternative` is the engine's best move other than the one played. Scores and
+    win probabilities are white-POV, matching engine output.
     """
     c = config or ClassificationConfig()
-    mover_win_pct_before = _white_pov_to_side_win_pct(win_pct_before, side)
-    mover_win_pct_after = _white_pov_to_side_win_pct(win_pct_after, side)
+    side = board.turn
 
-    # Elo-dependent thresholds
-    if elo is not None and elo < c.brilliant_low_elo_max_win_pct_threshold:
-        max_win_before = c.brilliant_low_elo_max_win_pct_before
-    else:
-        max_win_before = c.brilliant_max_win_pct_before
-
-    # Condition 1: move is best or near-best
-    if ep_loss > c.brilliant_ep_tolerance:
+    if ep_loss > c.brilliant_ep_tolerance or rank is None or rank > c.brilliant_max_rank:
         return False
-
-    # Condition 2: heavy piece sacrifice (or minor piece at low Elo)
-    if not _is_heavy_piece_sacrifice(board_before, board_after, move, side, elo, c):
+    if _white_pov_to_side_win_pct(win_pct_after, side) < c.brilliant_min_win_pct_after:
         return False
-
-    # Condition 3: not losing after the sacrifice
-    if mover_win_pct_after < c.brilliant_min_win_pct_after:
+    if alternative is not None and _wins_without_sacrifice(
+        alternative.score_cp, alternative.mate_in, played_mate_in, side, c,
+    ):
         return False
+    return is_piece_sacrifice(board, move)
 
-    # Condition 4: not already completely winning before the sacrifice
-    if mover_win_pct_before > max_win_before:
+
+def _wins_without_sacrifice(
+    alternative_cp: Optional[int],
+    alternative_mate_in: Optional[int],
+    played_mate_in: Optional[int],
+    side: chess.Color,
+    config: ClassificationConfig,
+) -> bool:
+    """True if the best other move was completely winning too. Sacrificing for a
+    forced mate still counts, unless the other move also mates."""
+    if alternative_mate_in is not None:
+        return mate_for_side(alternative_mate_in, side) > 0
+    if alternative_cp is None or mate_for_side(played_mate_in, side) > 0:
         return False
-
-    # Condition 5: material not recovered quickly in PV
-    if _material_recovered_in_pv(board_after, played_pv, side, depth=c.brilliant_pv_depth_check):
-        return False
-
-    # Condition 6: sacrifice leads to something decisive
-    # Check for mate in engine result or in PV positions
-    has_mate = mate_for_side(played_mate_in, side) > 0
-    if not has_mate:
-        has_mate = _pv_has_checkmate(board_after, played_pv, max_depth=c.brilliant_pv_depth_check)
-    if not has_mate and mover_win_pct_after < c.brilliant_decisive_win_pct:
-        return False
-
-    return True
+    mover_cp = alternative_cp if side == chess.WHITE else -alternative_cp
+    return mover_cp > config.brilliant_max_alternative_cp
 
 
 def _elo_thresholds(elo: Optional[int]) -> dict:

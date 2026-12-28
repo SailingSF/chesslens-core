@@ -420,20 +420,16 @@ class ContextAssembler:
         if played_move is not None and ep_loss_val is not None and best_win_pct is not None and played_win_pct is not None:
             side = board.turn
 
-            # Check Brilliant (sacrifice-based, unchanged)
-            board_after = board.copy()
-            board_after.push(played_move)
             is_brilliant = detect_brilliant(
-                board_before=board,
-                board_after=board_after,
+                board=board,
                 move=played_move,
                 ep_loss=ep_loss_val,
-                win_pct_before=best_win_pct,
                 win_pct_after=played_win_pct,
-                played_pv=played_candidate.pv[1:] if played_candidate is not None else [],
+                rank=played_move_rank,
                 played_mate_in=played_candidate.mate_in if played_candidate is not None else None,
-                side=side,
-                elo=player_elo,
+                alternative=next(
+                    (c for c in engine_result.candidates if c.move != played_move), None,
+                ),
                 config=self._config,
             )
 
