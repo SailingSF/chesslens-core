@@ -3,16 +3,17 @@ Middleware to allow per-request LLM provider configuration.
 
 Open-source users paste their own API key in the UI. Headers supported:
 
-  X-Anthropic-Key     — Anthropic API key override
-  X-OpenAI-Key        — OpenAI API key override
-  X-LLM-Provider      — "anthropic" or "openai"
-  X-LLM-Model         — model name (e.g. "gpt-5.5", "claude-sonnet-4-6")
-  X-LLM-Reasoning     — reasoning effort for OpenAI reasoning models:
+  X-<provider>-Key    — API key override, e.g. X-Anthropic-Key, X-OpenAI-Key
+  X-LLM-Provider      — a provider id from config.llm_models.PROVIDERS
+  X-LLM-Model         — model name (e.g. "gpt-6.2-sol", "claude-sonnet-5-6")
+  X-LLM-Reasoning     — reasoning effort, for models that support it:
                          "low" | "medium" | "high"
 
 The middleware attaches these to the request object so that API views can
 build an LLMConfig without re-parsing headers.
 """
+
+from config.llm_models import PROVIDERS
 
 
 class LLMMiddleware:
@@ -21,11 +22,14 @@ class LLMMiddleware:
 
     def _attach(self, request):
         h = request.headers
-        if key := h.get("X-Anthropic-Key", ""):
-            request.anthropic_api_key = key
-        if key := h.get("X-OpenAI-Key", ""):
-            request.openai_api_key = key
+        for id in PROVIDERS:
+            if key := h.get(f"X-{id}-Key", ""):
+                setattr(request, f"{id}_api_key", key)
         if provider := h.get("X-LLM-Provider", ""):
+            if provider not in PROVIDERS:
+                # A browser can still have a since-removed provider saved; its
+                # model means nothing elsewhere, so use the defaults.
+                return
             request.llm_provider = provider
         if model := h.get("X-LLM-Model", ""):
             request.llm_model = model

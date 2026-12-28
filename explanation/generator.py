@@ -7,9 +7,8 @@ Returns a 2-3 sentence explanation string.
 The LLM never calculates — it only narrates. All chess facts in the prompt
 come from the engine and context assembly layers.
 
-Supports two providers:
-  - Anthropic (Claude) — model names starting with "claude-"
-  - OpenAI — all other model names, accessed via the Responses API
+Speaks three wire formats, chosen by the provider's entry in config/llm_models.py:
+Anthropic Messages, OpenAI Responses, and OpenAI Chat Completions.
 
 Uses async clients throughout to avoid blocking the event loop.
 """
@@ -26,8 +25,8 @@ from django.conf import settings
 
 from analysis.context import AssembledContext
 from analysis.priority import PriorityResult, PriorityTier
+from config.llm_models import PROVIDERS, server_key, supports_effort
 from explanation.providers import (
-    ANTHROPIC_EFFORT_MODELS,
     DEFAULT_ANTHROPIC_MODEL,
     LLMConfig,
 )
@@ -41,6 +40,11 @@ from explanation.templates.game_review import (
 
 logger = logging.getLogger(__name__)
 
+# Reasoning models spend the token budget on thinking before any text, so the
+# small per-explanation caps would truncate or blank the answer. Length is set by
+# the prompt; this only leaves room to think.
+MIN_REASONING_MAX_TOKENS = 8192
+
 SkillLevel = Literal["beginner", "intermediate", "advanced"]
 
 
@@ -52,34 +56,22 @@ class ExplanationGenerator:
         self._anthropic_default = anthropic_client or anthropic.AsyncAnthropic(
             api_key=settings.ANTHROPIC_API_KEY,
         )
-        # Per-key client caches: keyed by api_key string
-        self._anthropic_clients: dict[str, anthropic.AsyncAnthropic] = {}
-        self._openai_clients: dict[str, openai.AsyncOpenAI] = {}
+        # Client cache, keyed by (provider, api_key)
+        self._clients: dict[tuple[str, str], anthropic.AsyncAnthropic | openai.AsyncOpenAI] = {}
 
-    # ------------------------------------------------------------------
-    # Client helpers
-    # ------------------------------------------------------------------
-
-    def _get_anthropic_client(self, api_key: str | None) -> anthropic.AsyncAnthropic:
-        if not api_key:
+    def get_client(
+        self, provider: str, api_key: str | None = None
+    ) -> anthropic.AsyncAnthropic | openai.AsyncOpenAI:
+        """SDK client for a provider, using the server's key unless one is given.
+        Shared with other modules (e.g. the chat agent)."""
+        if provider == "anthropic" and not api_key:
             return self._anthropic_default
-        if api_key not in self._anthropic_clients:
-            self._anthropic_clients[api_key] = anthropic.AsyncAnthropic(api_key=api_key)
-        return self._anthropic_clients[api_key]
-
-    def _get_openai_client(self, api_key: str | None) -> openai.AsyncOpenAI:
-        key = api_key or getattr(settings, "OPENAI_API_KEY", "")
-        if key not in self._openai_clients:
-            self._openai_clients[key] = openai.AsyncOpenAI(api_key=key)
-        return self._openai_clients[key]
-
-    # Public accessors so other modules (e.g. the chat agent) can reuse the
-    # same per-API-key client cache instead of constructing their own.
-    def get_anthropic_client(self, api_key: str | None) -> anthropic.AsyncAnthropic:
-        return self._get_anthropic_client(api_key)
-
-    def get_openai_client(self, api_key: str | None) -> openai.AsyncOpenAI:
-        return self._get_openai_client(api_key)
+        key = api_key or server_key(provider)
+        if (provider, key) not in self._clients:
+            spec = PROVIDERS[provider]
+            sdk = anthropic.AsyncAnthropic if spec.api == "anthropic" else openai.AsyncOpenAI
+            self._clients[provider, key] = sdk(api_key=key, base_url=spec.base_url)
+        return self._clients[provider, key]
 
     # ------------------------------------------------------------------
     # Low-level call helpers
@@ -89,19 +81,16 @@ class ExplanationGenerator:
         self,
         messages: list[dict],
         *,
+        client: anthropic.AsyncAnthropic,
         model: str,
         max_tokens: int,
         system: str | None = None,
-        api_key: str | None = None,
         effort: str | None = None,
     ) -> str:
-        client = self._get_anthropic_client(api_key)
         kwargs: dict = dict(model=model, max_tokens=max_tokens, messages=messages)
         if system:
             kwargs["system"] = system
-        # Apply reasoning effort only to models that support output_config.effort
-        # (e.g. Opus/Sonnet); Haiku and older models would reject it.
-        if effort and model in ANTHROPIC_EFFORT_MODELS:
+        if effort:
             kwargs["output_config"] = {"effort": effort}
         try:
             message = await retry_overloaded(lambda: client.messages.create(**kwargs))
@@ -115,28 +104,38 @@ class ExplanationGenerator:
         self,
         messages: list[dict],
         *,
+        client: openai.AsyncOpenAI,
+        chat: bool,
         model: str,
         max_tokens: int,
         system: str | None = None,
-        api_key: str | None = None,
         reasoning_effort: str | None = None,
     ) -> str:
-        client = self._get_openai_client(api_key)
+        """Call the Responses API, or Chat Completions when `chat` is set."""
         # Prepend system message if provided
         input_messages: list[dict] = []
         if system:
             input_messages.append({"role": "system", "content": system})
         input_messages.extend(messages)
 
-        kwargs: dict = dict(
-            model=model,
-            input=input_messages,
-            max_output_tokens=max_tokens,
-        )
-        if reasoning_effort:
-            kwargs["reasoning"] = {"effort": reasoning_effort}
-
         try:
+            if chat:
+                kwargs: dict = dict(model=model, messages=input_messages, max_tokens=max_tokens)
+                if reasoning_effort:
+                    kwargs["reasoning_effort"] = reasoning_effort
+                completion = await client.chat.completions.create(**kwargs)
+                # Some providers report a failure as HTTP 200 with no choices.
+                if not completion.choices:
+                    logger.warning(
+                        "%s returned no choices (%s), skipping explanation",
+                        model, getattr(completion, "error", None),
+                    )
+                    return ""
+                return (completion.choices[0].message.content or "").strip()
+
+            kwargs = dict(model=model, input=input_messages, max_output_tokens=max_tokens)
+            if reasoning_effort:
+                kwargs["reasoning"] = {"effort": reasoning_effort}
             response = await client.responses.create(**kwargs)
             return response.output_text.strip()
         except openai.RateLimitError:
@@ -154,22 +153,26 @@ class ExplanationGenerator:
         max_tokens: int,
         system: str | None = None,
     ) -> str:
-        if llm_config.is_openai:
+        client = self.get_client(llm_config.provider, llm_config.api_key)
+        if supports_effort(llm_config.model):
+            max_tokens = max(max_tokens, MIN_REASONING_MAX_TOKENS)
+        if llm_config.api != "anthropic":
             return await self._call_openai(
                 messages,
+                client=client,
+                chat=llm_config.api == "openai-chat",
                 model=llm_config.model,
                 max_tokens=max_tokens,
                 system=system,
-                api_key=llm_config.api_key,
-                reasoning_effort=llm_config.reasoning_effort,
+                reasoning_effort=llm_config.reasoning_effort if llm_config.supports_effort else None,
             )
         return await self._call_anthropic(
             messages,
+            client=client,
             model=llm_config.model,
             max_tokens=max_tokens,
             system=system,
-            api_key=llm_config.api_key,
-            effort=llm_config.reasoning_effort,
+            effort=llm_config.reasoning_effort if llm_config.supports_effort else None,
         )
 
     # ------------------------------------------------------------------
@@ -182,6 +185,7 @@ class ExplanationGenerator:
         priority: PriorityResult,
         skill_level: SkillLevel = "intermediate",
         *,
+        player_color: str | None = None,
         llm_config: LLMConfig | None = None,
         # Legacy params — used when llm_config is not provided
         model: str = DEFAULT_ANTHROPIC_MODEL,
@@ -190,7 +194,7 @@ class ExplanationGenerator:
     ) -> str:
         """Standalone (stateless) explanation for a single position."""
         cfg = llm_config or LLMConfig(model=model, api_key=api_key)
-        prompt = build_game_review_prompt(context, priority, skill_level)
+        prompt = build_game_review_prompt(context, priority, skill_level, player_color)
         return await self._call_llm(
             [{"role": "user", "content": prompt}],
             llm_config=cfg,
@@ -206,6 +210,7 @@ class ExplanationGenerator:
         conversation: list[dict],
         system_prompt: str,
         *,
+        player_color: str = "white",
         llm_config: LLMConfig | None = None,
         # Legacy params
         model: str = DEFAULT_ANTHROPIC_MODEL,
@@ -218,7 +223,7 @@ class ExplanationGenerator:
         subsequent calls see the full history.
         """
         cfg = llm_config or LLMConfig(model=model, api_key=api_key)
-        user_msg = build_move_user_message(context, priority, move_number, color)
+        user_msg = build_move_user_message(context, priority, move_number, color, player_color)
         conversation.append({"role": "user", "content": user_msg})
 
         text = await self._call_llm(

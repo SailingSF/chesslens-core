@@ -64,6 +64,7 @@ import chess
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from analysis.expected_points import SigmoidWDLProvider, classify_ep_loss
+from analysis.special_moves import _wins_without_sacrifice, is_piece_sacrifice, mate_for_side
 from chess_engine.service import CandidateMove, EngineResult
 from config.classification import ClassificationConfig
 from tests.test_classification_comparison import (
@@ -989,15 +990,12 @@ class MoveFeatures:
     candidate_gap_cp: int | None
     has_played_eval: bool
     has_concrete_blunder_evidence: bool
-    material_delta_after_move: int
-    captured_piece_value: int
-    move_is_capture: bool
+    played_rank: int | None
+    is_sacrifice: bool
     is_recapture: bool
     in_check_before: bool
     legal_count_if_in_check: int | None
     response_capture_same_square: bool
-    played_material_recovery_ply: int | None
-    played_checkmate_ply: int | None
     best_material_gain_ply: int | None
 
 
@@ -1104,40 +1102,6 @@ def _piece_value(piece) -> int:
         chess.KING: 0,
     }
     return values.get(piece.piece_type, 0)
-
-
-def _earliest_material_recovery_ply(
-    board: chess.Board,
-    pv: list[chess.Move],
-    side: chess.Color,
-    max_depth: int = 8,
-) -> int | None:
-    initial_balance = _material_balance(board, side)
-    temp = board.copy()
-    for idx, move in enumerate(pv[:max_depth], start=1):
-        try:
-            temp.push(move)
-        except Exception:
-            break
-        if _material_balance(temp, side) >= initial_balance:
-            return idx
-    return None
-
-
-def _earliest_checkmate_ply(
-    board: chess.Board,
-    pv: list[chess.Move],
-    max_depth: int = 8,
-) -> int | None:
-    temp = board.copy()
-    for idx, move in enumerate(pv[:max_depth], start=1):
-        try:
-            temp.push(move)
-        except Exception:
-            break
-        if temp.is_checkmate():
-            return idx
-    return None
 
 
 def _earliest_best_material_gain_ply(
@@ -1262,23 +1226,17 @@ def _extract_move_features(
     opp_mat_before = _material_balance(board, not side)
     opp_mat_after = _material_balance(board_after, not side)
 
-    move_is_capture = board.is_capture(played_move)
-    captured_piece_value = _piece_value(board.piece_at(played_move.to_square)) if move_is_capture else 0
+    played_rank = next(
+        (i for i, c in enumerate(engine_result.candidates, start=1) if c.move == played_move), None
+    )
     has_concrete_blunder_evidence = False
-    if played_candidate is not None and played_candidate.mate_in is not None and played_candidate.mate_in < 0:
+    if played_candidate is not None and mate_for_side(played_candidate.mate_in, side) < 0:
         has_concrete_blunder_evidence = True
     if (mat_after - opp_mat_after) < (mat_before - opp_mat_before):
         has_concrete_blunder_evidence = True
     if _has_hanging_capture_after(board_after, side):
         has_concrete_blunder_evidence = True
 
-    played_pv_tail = played_candidate.pv[1:] if played_candidate is not None else []
-    played_material_recovery_ply = _earliest_material_recovery_ply(
-        board_after, played_pv_tail, side
-    ) if played_candidate is not None else None
-    played_checkmate_ply = _earliest_checkmate_ply(
-        board_after, played_pv_tail
-    ) if played_candidate is not None else None
     best_material_gain_ply = _earliest_best_material_gain_ply(board, best, side)
 
     return MoveFeatures(
@@ -1307,9 +1265,13 @@ def _extract_move_features(
         candidate_gap_cp=candidate_gap_cp,
         has_played_eval=(played_candidate is not None),
         has_concrete_blunder_evidence=has_concrete_blunder_evidence,
-        material_delta_after_move=mat_before - mat_after,
-        captured_piece_value=captured_piece_value,
-        move_is_capture=move_is_capture,
+        played_rank=played_rank,
+        # Slow to compute, and only top moves can be brilliant.
+        is_sacrifice=(
+            played_rank is not None
+            and played_rank <= ClassificationConfig().brilliant_max_rank
+            and is_piece_sacrifice(board, played_move)
+        ),
         is_recapture=_is_recapture(board, played_move),
         in_check_before=board.is_check(),
         legal_count_if_in_check=board.legal_moves.count() if board.is_check() else None,
@@ -1318,8 +1280,6 @@ def _extract_move_features(
             and len(board.move_stack) > 0
             and board.move_stack[-1].to_square == played_move.to_square
         ),
-        played_material_recovery_ply=played_material_recovery_ply,
-        played_checkmate_ply=played_checkmate_ply,
         best_material_gain_ply=best_material_gain_ply,
     )
 
@@ -1511,48 +1471,25 @@ def _white_pov_to_side_win_pct(win_pct: float, side: chess.Color) -> float:
     return 1.0 - win_pct if side == chess.BLACK else win_pct
 
 
-def _is_heavy_piece_sacrifice(feature: MoveFeatures, config: ClassificationConfig) -> bool:
-    if feature.player_elo is not None and feature.player_elo < config.brilliant_low_elo_threshold:
-        min_sacrifice = config.brilliant_low_elo_material_sacrifice
-    else:
-        min_sacrifice = config.brilliant_min_material_sacrifice
-    if feature.material_delta_after_move < min_sacrifice:
-        return False
-    if feature.move_is_capture and feature.captured_piece_value >= feature.material_delta_after_move:
-        return False
-    return True
-
-
 def _detect_brilliant_precomputed(
     feature: MoveFeatures,
     config: ClassificationConfig,
     ep_loss: float,
-    best_win_pct: float,
     played_win_pct: float,
 ) -> bool:
-    mover_win_pct_before = _white_pov_to_side_win_pct(best_win_pct, feature.side)
-    mover_win_pct_after = _white_pov_to_side_win_pct(played_win_pct, feature.side)
-    if feature.player_elo is not None and feature.player_elo < config.brilliant_low_elo_max_win_pct_threshold:
-        max_win_before = config.brilliant_low_elo_max_win_pct_before
-    else:
-        max_win_before = config.brilliant_max_win_pct_before
+    if not feature.is_sacrifice or feature.played_rank > config.brilliant_max_rank:
+        return False
     if ep_loss > config.brilliant_ep_tolerance:
         return False
-    if not _is_heavy_piece_sacrifice(feature, config):
+    if _white_pov_to_side_win_pct(played_win_pct, feature.side) < config.brilliant_min_win_pct_after:
         return False
-    if mover_win_pct_after < config.brilliant_min_win_pct_after:
-        return False
-    if mover_win_pct_before > max_win_before:
-        return False
-    if (feature.played_material_recovery_ply is not None
-            and feature.played_material_recovery_ply <= config.brilliant_pv_depth_check):
-        return False
-    has_mate = feature.played_mate_in is not None and feature.played_mate_in > 0
-    if not has_mate and feature.played_checkmate_ply is not None:
-        has_mate = feature.played_checkmate_ply <= config.brilliant_pv_depth_check
-    if not has_mate and mover_win_pct_after < config.brilliant_decisive_win_pct:
-        return False
-    return True
+    if feature.is_engine_top:
+        alternative = feature.second_cp, feature.second_mate_in
+    else:
+        alternative = feature.best_cp, feature.best_mate_in
+    return not _wins_without_sacrifice(
+        *alternative, feature.played_mate_in, feature.side, config
+    )
 
 
 def _detect_great_precomputed(
@@ -1573,8 +1510,7 @@ def _detect_great_precomputed(
             return False
     if (feature.candidate_gap_cp is not None
             and feature.candidate_gap_cp >= config.great_min_candidate_gap_cp
-            and feature.best_mate_in is not None
-            and feature.best_mate_in > 0
+            and mate_for_side(feature.best_mate_in, feature.side) > 0
             and feature.second_mate_in is None):
         return True
     if (feature.candidate_gap_cp is not None
@@ -1637,7 +1573,7 @@ def _detect_miss_precomputed(
         return False
 
     has_concrete_opportunity = False
-    if feature.best_mate_in is not None and feature.best_mate_in > 0:
+    if mate_for_side(feature.best_mate_in, feature.side) > 0:
         has_concrete_opportunity = True
     if not has_concrete_opportunity and feature.best_material_gain_ply is not None:
         has_concrete_opportunity = feature.best_material_gain_ply <= config.miss_best_wins_material_depth
@@ -1712,7 +1648,7 @@ def classify_precomputed_move(
     is_miss = False
     if feature.has_played_eval and ep_loss is not None and best_win_pct is not None and played_win_pct is not None:
         is_brilliant = _detect_brilliant_precomputed(
-            feature, config, ep_loss, best_win_pct, played_win_pct
+            feature, config, ep_loss, played_win_pct
         )
         is_great = _detect_great_precomputed(
             feature, config, prev_context, ep_loss, best_win_pct, played_win_pct
@@ -1902,7 +1838,6 @@ def _is_valid_phase3_config(config: ClassificationConfig) -> bool:
         and config.miss_opponent_ep_loss_threshold >= 0.02
         and config.miss_min_ep_loss >= 0.02
         and config.ep_excellent_low_elo > 0
-        and 0.6 <= config.brilliant_low_elo_max_win_pct_before <= 0.98
         and 600 <= config.elo_scale_midpoint <= 2200
         and 0.3 <= config.miss_best_win_pct_threshold <= 0.95
     )
@@ -2311,7 +2246,6 @@ def phase3_fine_tune(
             "miss_opponent_ep_loss_threshold": (-0.02, 0.02),
             "miss_min_ep_loss": (-0.03, 0.03),
             "miss_best_win_pct_threshold": (-0.05, 0.05),
-            "brilliant_low_elo_max_win_pct_before": (-0.05, 0.05),
             "ep_excellent_low_elo": (-0.002, 0.002),
             "excellent_elo_threshold": (-200, 200),
         },
@@ -2331,7 +2265,6 @@ def phase3_fine_tune(
             "miss_opponent_ep_loss_threshold": (-0.01, 0.01),
             "miss_min_ep_loss": (-0.015, 0.015),
             "miss_best_win_pct_threshold": (-0.03, 0.03),
-            "brilliant_low_elo_max_win_pct_before": (-0.03, 0.03),
             "ep_excellent_low_elo": (-0.001, 0.001),
             "excellent_elo_threshold": (-100, 100),
         },
@@ -2351,7 +2284,6 @@ def phase3_fine_tune(
             "miss_opponent_ep_loss_threshold": (-0.005, 0.005),
             "miss_min_ep_loss": (-0.01, 0.01),
             "miss_best_win_pct_threshold": (-0.015, 0.015),
-            "brilliant_low_elo_max_win_pct_before": (-0.015, 0.015),
             "ep_excellent_low_elo": (-0.0005, 0.0005),
             "excellent_elo_threshold": (-50, 50),
         },
@@ -2608,8 +2540,7 @@ def print_results(
         )
         print(
             f"       filters: great_wp_before=[{config.great_min_win_pct_before:.2f}, "
-            f"{config.great_max_win_pct_before:.2f}], "
-            f"brilliant_low_elo_max_wp={config.brilliant_low_elo_max_win_pct_before:.2f}"
+            f"{config.great_max_win_pct_before:.2f}]"
         )
         by_class = stats.get("by_class", {})
         for cls in sorted(by_class, key=lambda x: by_class[x]["total"], reverse=True):
@@ -2710,8 +2641,6 @@ def print_config_as_python(config: ClassificationConfig, label: str = "Best conf
     print(f"    ep_excellent_low_elo      = {config.ep_excellent_low_elo}")
     print(f"    miss_opponent_ep_loss_threshold = {config.miss_opponent_ep_loss_threshold}")
     print(f"    miss_min_ep_loss = {config.miss_min_ep_loss}")
-    print(f"    brilliant_low_elo_max_win_pct_before = {config.brilliant_low_elo_max_win_pct_before}")
-    print(f"    brilliant_low_elo_max_win_pct_threshold = {config.brilliant_low_elo_max_win_pct_threshold}")
 
 
 # ---------------------------------------------------------------------------

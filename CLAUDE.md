@@ -63,13 +63,15 @@ Accepts engine output + `chess.Board`, returns enriched context: opening name, t
 Accepts multi-PV engine output + optional board, returns `PriorityTier` (CRITICAL/TACTICAL/STRATEGIC). Pass the board to enable accurate capture detection in PV lines.
 
 ### LLMConfig (`explanation/providers.py`)
-Provider-agnostic config. Model names starting with `claude-` → Anthropic; everything else → OpenAI (via the Responses API). Use `make_llm_config(provider, model, api_key, reasoning_effort)` to build one.
+Provider-agnostic config. Use `make_llm_config(provider, model, api_key, reasoning_effort)` to build one. If no provider is given, `claude-*` models → Anthropic and everything else → OpenAI.
+
+Providers live in the `PROVIDERS` registry in `config/llm_models.py`; each declares its wire format (`anthropic`, `openai-responses` or `openai-chat`). Adding a compatible provider means adding one entry (see the README) — never branch on a provider id elsewhere. Models are not hardcoded: they are fetched from the provider's API, keeping the last ~6 months.
 
 ### ExplanationGenerator (`explanation/generator.py`)
 **Async.** Accepts assembled context + skill level + LLMConfig, calls the chosen provider, returns a 2-3 sentence explanation. Use `get_explainer()` for the singleton.
 
 ### GameAnalyzer (`game/analyzer.py`)
-Top-level orchestrator: iterates PGN moves, calls engine, assembles context, filters which moves deserve explanations (cp loss threshold + priority escalation), calls the LLM. Skips forced moves and recaptures.
+Top-level orchestrator: iterates PGN moves, calls engine, assembles context, filters which moves deserve explanations (cp loss threshold + priority escalation), calls the LLM. Skips forced moves (one legal option).
 
 ### Chess.com Import (`chesscom/`)
 Optional one-time import of a player's chess.com game history into a local folder (`IMPORTED_GAMES_DIR`, default `imported_games/`, gitignored). `ChessComClient` (`client.py`) calls the public API via async httpx with serial requests + 429 retry; `GameImporter` (`importer.py`) yields per-archive progress events for SSE and keeps `index.json` (metadata + idempotency ledger) updated per archive, so interrupted imports resume and completed past months are never re-fetched. Standard-chess games only; variants and PGN-less games are skipped. `storage.py` resolves filenames exclusively through the index (no client-supplied paths). The Game Review page shows a picker for imported games that fills the PGN textarea — the review pipeline itself is unchanged.
@@ -81,11 +83,12 @@ Optional one-time import of a player's chess.com game history into a local folde
 | POST | `/api/game-review/` | Submit PGN, stream analysis via SSE |
 | POST | `/api/position-explorer/` | Analyze single FEN synchronously |
 | GET  | `/api/engines/` | List available Stockfish engines |
+| GET  | `/api/models/?provider=` | List a provider's recent LLM models, fetched live |
 | POST | `/api/chesscom-import/` | Import a chess.com user's game history, stream progress via SSE |
 | GET  | `/api/imported-games/` | List imported players, or games with `?username=` |
 | GET  | `/api/imported-games/<username>/<game_id>/` | Fetch one imported game's PGN + metadata |
 
-Per-request LLM overrides come from headers (`X-LLM-Provider`, `X-LLM-Model`, `X-LLM-Reasoning`, `X-Anthropic-Key`, `X-OpenAI-Key`) handled by `ui/middleware.py::LLMMiddleware`, or from body fields (`llm_provider`, `llm_model`, `llm_reasoning_effort`). Body fields take precedence.
+Per-request LLM overrides come from headers (`X-LLM-Provider`, `X-LLM-Model`, `X-LLM-Reasoning`, and `X-<provider>-Key`, e.g. `X-OpenAI-Key`) handled by `ui/middleware.py::LLMMiddleware`, or from body fields (`llm_provider`, `llm_model`, `llm_reasoning_effort`). Body fields take precedence.
 
 ## Service Singletons
 
@@ -97,6 +100,12 @@ Services that are expensive to create (engine pool, LLM clients) use module-leve
 These are safe to call from async views.
 
 ## Important Patterns
+
+### Brilliant moves
+`detect_brilliant` follows chess.com's definition: a best or nearly best move that sacrifices a piece, isn't worse for the player afterwards, and without which they weren't already winning. `is_piece_sacrifice` decides what a sacrifice is from the board alone. The played move never loses the mover's own material by itself, so look at what the opponent can take next, not at material before and after the move.
+
+### White POV inside, player POV outside
+The engine, classifier and `AssembledContext` keep cp, mate and win probability in white's POV; use `mate_for_side` / `_white_pov_to_side_win_pct` to read them for a side. `api/views.py` converts to the player's side in responses, and prompts say whose advantage it is. `player_color` defaults to white for game review and to the side to move for the explorer and chat.
 
 ### SAN before push
 Always compute `board.san(move)` **before** `board.push(move)`. The `san()` method requires the move to be legal in the current board state.

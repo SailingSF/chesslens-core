@@ -12,6 +12,7 @@ from __future__ import annotations
 
 from analysis.context import AssembledContext
 from analysis.priority import PriorityResult, PriorityTier
+from explanation.prompts import format_eval
 
 _SKILL_INSTRUCTIONS = {
     "beginner": (
@@ -54,6 +55,11 @@ and its classification (best, excellent, good, inaccuracy, mistake, blunder)
 - **pawn_structure**: Notable pawn features — isolated, doubled, or passed pawns
 - **priority_tier** / **trigger**: How urgent this position is (CRITICAL / TACTICAL / STRATEGIC) and why
 - **threat_narrative**: Which pieces are attacked, hanging, or under pressure
+- **player_expected_win**: The player's ({player_color}'s) expected win before and after the move. \
+It falls when the player errs and rises when {opponent_color} errs
+
+Everything except player_expected_win describes the position before the move, with the side making that move \
+to play. On {opponent_color}'s moves, best_move, pv and trigger are your opponent's chances, not the player's.
 
 Your job is to **narrate, not calculate**. All chess facts (best moves, scores, tactics) come from the engine. \
 Use only the data provided.
@@ -70,6 +76,7 @@ def build_move_user_message(
     priority: PriorityResult,
     move_number: int,
     color: str,
+    player_color: str = "white",
 ) -> str:
     """Build a structured user message for one move in the narrative conversation."""
     tactics_line = (
@@ -93,7 +100,15 @@ best_move: {context.best_move_san}
 {tactics_line}
 {pawn_line}
 priority_tier: {priority.tier.value} — {priority.trigger}
-threat_narrative: {context.threat_narrative}"""
+threat_narrative: {context.threat_narrative}
+player_expected_win: {_win_pct(context.win_pct_before, player_color)} → {_win_pct(context.win_pct_after, player_color)}"""
+
+
+def _win_pct(white_win_pct: float | None, player_color: str) -> str:
+    """Format a white-POV win probability from the player's side."""
+    if white_win_pct is None:
+        return "unknown"
+    return f"{1 - white_win_pct if player_color == 'black' else white_win_pct:.0%}"
 
 
 def build_game_summary_request() -> str:
@@ -109,8 +124,11 @@ def build_game_review_prompt(
     context: AssembledContext,
     priority: PriorityResult,
     skill_level: str,
+    player_color: str | None = None,
 ) -> str:
     skill_instruction = _SKILL_INSTRUCTIONS.get(skill_level, _SKILL_INSTRUCTIONS["intermediate"])
+    side_to_move = "black" if context.fen.split()[1] == "b" else "white"
+    player_color = player_color or side_to_move
 
     opening_line = (
         f"Opening: {context.opening_name} ({context.eco_code})"
@@ -144,6 +162,11 @@ def build_game_review_prompt(
 
 Position (FEN): {context.fen}
 {opening_line}{deviation_note}
+
+The player has the {player_color} pieces. Address them as "you" and explain the position from {player_color}'s side.
+Side to move: {side_to_move} ({"the player" if side_to_move == player_color else "the player's opponent"})
+Evaluation: {format_eval(context.best_move_cp, context.mate_in)}
+Player's expected win: {_win_pct(context.win_pct_before, player_color)}
 
 Move played: {context.played_move_san or 'N/A'} ({context.cp_loss_label}, {context.played_move_cp_loss or 0}cp loss)
 Engine best move: {context.best_move_san}

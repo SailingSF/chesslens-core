@@ -1,7 +1,9 @@
 from rest_framework import serializers
 
+from config.llm_models import PROVIDERS
+
 SKILL_LEVELS = ["beginner", "intermediate", "advanced"]
-LLM_PROVIDERS = ["anthropic", "openai"]
+LLM_PROVIDERS = list(PROVIDERS)
 REASONING_EFFORTS = ["low", "medium", "high"]
 
 
@@ -27,6 +29,7 @@ class ChessComImportSerializer(serializers.Serializer):
 class PositionExplorerSerializer(serializers.Serializer):
     fen = serializers.CharField()
     skill_level = serializers.ChoiceField(choices=SKILL_LEVELS, default="intermediate")
+    player_color = serializers.ChoiceField(choices=["white", "black"], required=False)
     question = serializers.CharField(required=False, allow_blank=True)
     engine_id = serializers.CharField(required=False, allow_blank=True)
     llm_provider = serializers.ChoiceField(choices=LLM_PROVIDERS, required=False)
@@ -44,6 +47,7 @@ class ChatMessageSerializer(serializers.Serializer):
 class PositionChatSerializer(serializers.Serializer):
     fen = serializers.CharField()
     skill_level = serializers.ChoiceField(choices=SKILL_LEVELS, default="intermediate")
+    player_color = serializers.ChoiceField(choices=["white", "black"], required=False)
     messages = serializers.ListField(child=ChatMessageSerializer(), allow_empty=False)
     engine_id = serializers.CharField(required=False, allow_blank=True)
     llm_provider = serializers.ChoiceField(choices=LLM_PROVIDERS, required=False)

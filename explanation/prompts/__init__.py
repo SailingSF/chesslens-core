@@ -29,20 +29,27 @@ def analyze_position_tool() -> dict:
     return load_chat_prompts()["tool"]
 
 
-def build_chat_system_prompt(skill_level: str, position_context: str) -> str:
+def build_chat_system_prompt(
+    skill_level: str, position_context: str, player_color: Optional[str] = None,
+) -> str:
     """Fill the system prompt with the skill level and the position analysis."""
-    return load_chat_prompts()["system_prompt"].format(
+    prompts = load_chat_prompts()
+    return prompts["system_prompt"].format(
         skill_level=skill_level,
+        player=prompts["player"].format(color=player_color).strip() if player_color else "",
         position_context=position_context,
     )
 
 
-def _format_eval(cp: Optional[int], mate_in: Optional[int]) -> str:
+def format_eval(cp: Optional[int], mate_in: Optional[int]) -> str:
+    """Say who a white-POV score favours, so the model never interprets a sign."""
     if mate_in is not None:
         return f"mate in {abs(mate_in)} for {'White' if mate_in > 0 else 'Black'}"
     if cp is None:
         return "unknown"
-    return f"{cp / 100:+.2f} (white's perspective)"
+    if cp == 0:
+        return "equal"
+    return f"{'White' if cp > 0 else 'Black'} is better by {abs(cp) / 100:.2f}"
 
 
 def _format_candidate_lines(candidates: list[dict]) -> str:
@@ -50,7 +57,7 @@ def _format_candidate_lines(candidates: list[dict]) -> str:
         return "  (none)"
     lines = []
     for i, c in enumerate(candidates, 1):
-        ev = _format_eval(c.get("cp"), c.get("mate_in"))
+        ev = format_eval(c.get("cp"), c.get("mate_in"))
         pv = " ".join(c.get("pv") or [])
         lines.append(f"  {i}. {c['move']} [{ev}] — {pv}")
     return "\n".join(lines)
@@ -81,7 +88,7 @@ def format_position_context(
         side_to_move="White" if board.turn else "Black",
         opening=opening,
         best_move=context.best_move_san,
-        evaluation=_format_eval(context.best_move_cp, context.mate_in),
+        evaluation=format_eval(context.best_move_cp, context.mate_in),
         candidates=_format_candidate_lines(candidates),
         tactics=", ".join(context.tactical_patterns) if context.tactical_patterns else "none",
         pawns=pawn_line,

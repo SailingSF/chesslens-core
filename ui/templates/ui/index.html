@@ -30,6 +30,7 @@
             </select>
         </div>
     </div>
+    <p class="llm-effort-hint" id="llm-model-status" role="status" hidden></p>
     <p class="llm-effort-hint" id="llm-effort-hint" hidden>
         This model doesn't use a reasoning-effort setting.
     </p>
@@ -96,29 +97,19 @@
 {{ llm_config|json_script:"llm-config-data" }}
 <script>
 document.addEventListener('DOMContentLoaded', () => {
-    // Model registry from the server (config/llm_models.py) — single source of
-    // truth for which providers, models, and efforts appear in the picker.
+    // Providers and efforts come from config/llm_models.py; models are fetched
+    // live from the selected provider through /api/models/.
     const CONFIG = JSON.parse(document.getElementById('llm-config-data').textContent);
-
-    // Server-side key availability from Django context
-    const serverKeys = {
-        anthropic: {{ has_anthropic_key|yesno:"true,false" }},
-        openai:    {{ has_openai_key|yesno:"true,false" }},
-    };
 
     const providerSelect = document.getElementById('llm-provider-select');
     const modelSelect    = document.getElementById('llm-model-select');
     const effortSelect   = document.getElementById('llm-effort-select');
+    const modelStatus    = document.getElementById('llm-model-status');
     const effortHint     = document.getElementById('llm-effort-hint');
     const keyInput       = document.getElementById('api-key-input');
     const saveBtn        = document.getElementById('save-key-btn');
     const savedEl        = document.getElementById('key-saved');
     const serverBadge    = document.getElementById('server-key-badge');
-
-    const KEY_PLACEHOLDERS = {
-        anthropic: 'sk-ant-api03-…',
-        openai:    'sk-proj-…',
-    };
 
     // --- Provider dropdown ---
     for (const [id, p] of Object.entries(CONFIG.providers)) {
@@ -137,40 +128,55 @@ document.addEventListener('DOMContentLoaded', () => {
     }
     effortSelect.value = localStorage.getItem('chesslens_llm_effort') || CONFIG.default_effort;
 
-    function currentModelSupportsEffort() {
-        const p = CONFIG.providers[providerSelect.value];
-        const m = (p ? p.models : []).find(m => m.slug === modelSelect.value);
-        return !!(m && m.supports_effort);
-    }
+    let models = [];
 
     function updateEffortUI() {
-        const supported = currentModelSupportsEffort();
-        effortSelect.disabled = !supported;
-        effortHint.hidden = supported;
+        const m = models.find(m => m.slug === modelSelect.value);
+        effortSelect.disabled = !(m && m.supports_effort);
+        effortHint.hidden = !m || m.supports_effort;
     }
 
-    // Populate model dropdown for the given provider, preserving any saved choice.
-    function populateModels(provider) {
-        const saved = localStorage.getItem('chesslens_llm_model') || '';
-        const p = CONFIG.providers[provider] || { models: [], default_model: '' };
+    function showModels(list, status) {
+        models = list;
         modelSelect.innerHTML = '';
-        for (const m of p.models) {
-            const opt = document.createElement('option');
-            opt.value = m.slug;
-            opt.textContent = m.label;
-            modelSelect.appendChild(opt);
-        }
-        // Restore saved model if it belongs to this provider, else use default.
-        const match = p.models.find(m => m.slug === saved);
-        modelSelect.value = match ? saved : (p.default_model || p.models[0]?.slug || '');
+        for (const m of list) modelSelect.add(new Option(m.label, m.slug));
+        modelSelect.disabled = !list.length;
+        modelStatus.textContent = status;
+        modelStatus.hidden = !status;
         updateEffortUI();
+    }
+
+    // Fetch the provider's models, preserving any saved choice. Returns false if
+    // they couldn't be loaded or the user has since switched provider.
+    let latestLoad = 0;
+    async function loadModels(provider) {
+        const load = ++latestLoad;
+        showModels([], 'Loading models…');
+        const headers = ChessLens.keyHeader(provider);
+        let data;
+        try {
+            const resp = await fetch(`/api/models/?provider=${provider}`, { headers });
+            data = await resp.json();
+        } catch (err) {
+            data = { error: "Couldn't load models from the server." };
+        }
+        if (load !== latestLoad) return false;
+        if (data.error || !data.models.length) {
+            showModels([], data.error || 'No models available for this API key.');
+            return false;
+        }
+        showModels(data.models, '');
+        const saved = localStorage.getItem('chesslens_llm_model');
+        modelSelect.value = models.some(m => m.slug === saved) ? saved : data.default_model;
+        updateEffortUI();
+        return true;
     }
 
     // Update placeholder, server-key badge, and existing-key hint.
     function updateKeyUI(provider) {
-        keyInput.placeholder = KEY_PLACEHOLDERS[provider] || '';
+        keyInput.placeholder = CONFIG.providers[provider].key_placeholder;
 
-        const hasServerKey = serverKeys[provider];
+        const hasServerKey = CONFIG.providers[provider].has_server_key;
         serverBadge.hidden = !hasServerKey;
 
         const storedKey = ChessLens.getApiKey(provider);
@@ -182,14 +188,24 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     // Restore saved provider selection.
-    const savedProvider = localStorage.getItem('chesslens_llm_provider') || CONFIG.default_provider;
-    providerSelect.value = CONFIG.providers[savedProvider] ? savedProvider : CONFIG.default_provider;
-    populateModels(providerSelect.value);
+    if (!CONFIG.providers[ChessLens.getLLMProvider()]) {
+        // The saved provider has since been removed from the server config.
+        localStorage.removeItem('chesslens_llm_provider');
+        localStorage.removeItem('chesslens_llm_model');
+    }
+    providerSelect.value = ChessLens.getLLMProvider();
     updateKeyUI(providerSelect.value);
+    loadModels(providerSelect.value).then(ok => {
+        // No saved model, or it aged out of the list: store the one now shown,
+        // so reviews use what the picker displays.
+        if (ok && providerSelect.value === ChessLens.getLLMProvider()) {
+            localStorage.setItem('chesslens_llm_model', modelSelect.value);
+        }
+    });
 
     providerSelect.addEventListener('change', () => {
         const p = providerSelect.value;
-        populateModels(p);
+        loadModels(p);
         updateKeyUI(p);
         savedEl.hidden = true;
     });
@@ -200,23 +216,32 @@ document.addEventListener('DOMContentLoaded', () => {
     });
     effortSelect.addEventListener('change', () => { savedEl.hidden = true; });
 
-    function save() {
+    async function save() {
         const provider = providerSelect.value;
-        const model    = modelSelect.value;
         const key      = keyInput.value.trim();
+        const switched = provider !== ChessLens.getLLMProvider();
 
         localStorage.setItem('chesslens_llm_provider', provider);
-        if (model) localStorage.setItem('chesslens_llm_model', model);
         localStorage.setItem('chesslens_llm_effort', effortSelect.value);
+        if (modelSelect.value) {
+            localStorage.setItem('chesslens_llm_model', modelSelect.value);
+        } else if (switched) {
+            // Never leave the previous provider's model paired with this one.
+            localStorage.removeItem('chesslens_llm_model');
+        }
 
         if (key) {
-            const storageKey = provider === 'openai' ? 'openai_api_key' : 'anthropic_api_key';
-            localStorage.setItem(storageKey, key);
+            localStorage.setItem(`${provider}_api_key`, key);
             keyInput.value = '';
         }
 
         updateKeyUI(provider);
         savedEl.hidden = false;
+
+        // A new key may unlock a different set of models.
+        if (key && await loadModels(provider)) {
+            localStorage.setItem('chesslens_llm_model', modelSelect.value);
+        }
     }
 
     saveBtn.addEventListener('click', save);

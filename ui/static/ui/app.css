@@ -509,6 +509,7 @@ a:hover { color: var(--amber-hot); }
     color: #7dd9a0;
     margin-top: 10px;
 }
+.key-saved[hidden] { display: none; }
 .llm-config-card { margin-bottom: 24px; max-width: 560px; }
 .llm-config-card h2 {
     font-size: 13.5px;
@@ -525,7 +526,7 @@ a:hover { color: var(--amber-hot); }
 }
 .llm-selector-row {
     display: grid;
-    grid-template-columns: 1fr 1fr 1fr;
+    grid-template-columns: 1fr 2fr;
     gap: 10px;
     margin-bottom: 12px;
 }
@@ -625,11 +626,11 @@ a:hover { color: var(--amber-hot); }
     color: var(--paper-faint);
 }
 .analyze-form {
-    display: flex; gap: 12px;
+    display: flex; flex-wrap: wrap; gap: 12px;
     align-items: flex-end;
     margin-bottom: 20px;
 }
-.analyze-form-field { flex: 1; }
+.analyze-form-field { flex: 1 1 160px; }
 .explorer-empty {
     text-align: center;
     padding: 48px 0;

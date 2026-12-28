@@ -110,24 +110,6 @@ def _mate_to_cp(mate_in: Optional[int]) -> Optional[int]:
     return -_MATE_CP_BASE - mate_in * 10
 
 
-# Legacy cp-loss classifier — kept for backward compatibility but no longer
-# used as the primary classification method. EP-based classification is primary.
-def _classify_cp_loss(cp_loss: Optional[int]) -> str:
-    if cp_loss is None:
-        return "unknown"
-    if cp_loss == 0:
-        return "best"
-    if cp_loss <= 10:
-        return "excellent"
-    if cp_loss <= 30:
-        return "good"
-    if cp_loss < 100:
-        return "inaccuracy"
-    if cp_loss < 300:
-        return "mistake"
-    return "blunder"
-
-
 class ContextAssembler:
     def __init__(
         self,
@@ -438,20 +420,16 @@ class ContextAssembler:
         if played_move is not None and ep_loss_val is not None and best_win_pct is not None and played_win_pct is not None:
             side = board.turn
 
-            # Check Brilliant (sacrifice-based, unchanged)
-            board_after = board.copy()
-            board_after.push(played_move)
             is_brilliant = detect_brilliant(
-                board_before=board,
-                board_after=board_after,
+                board=board,
                 move=played_move,
                 ep_loss=ep_loss_val,
-                win_pct_before=best_win_pct,
                 win_pct_after=played_win_pct,
-                played_pv=played_candidate.pv[1:] if played_candidate is not None else [],
+                rank=played_move_rank,
                 played_mate_in=played_candidate.mate_in if played_candidate is not None else None,
-                side=side,
-                elo=player_elo,
+                alternative=next(
+                    (c for c in engine_result.candidates if c.move != played_move), None,
+                ),
                 config=self._config,
             )
 
