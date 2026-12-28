@@ -64,6 +64,7 @@ import chess
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from analysis.expected_points import SigmoidWDLProvider, classify_ep_loss
+from analysis.special_moves import mate_for_side
 from chess_engine.service import CandidateMove, EngineResult
 from config.classification import ClassificationConfig
 from tests.test_classification_comparison import (
@@ -1265,7 +1266,7 @@ def _extract_move_features(
     move_is_capture = board.is_capture(played_move)
     captured_piece_value = _piece_value(board.piece_at(played_move.to_square)) if move_is_capture else 0
     has_concrete_blunder_evidence = False
-    if played_candidate is not None and played_candidate.mate_in is not None and played_candidate.mate_in < 0:
+    if played_candidate is not None and mate_for_side(played_candidate.mate_in, side) < 0:
         has_concrete_blunder_evidence = True
     if (mat_after - opp_mat_after) < (mat_before - opp_mat_before):
         has_concrete_blunder_evidence = True
@@ -1547,7 +1548,7 @@ def _detect_brilliant_precomputed(
     if (feature.played_material_recovery_ply is not None
             and feature.played_material_recovery_ply <= config.brilliant_pv_depth_check):
         return False
-    has_mate = feature.played_mate_in is not None and feature.played_mate_in > 0
+    has_mate = mate_for_side(feature.played_mate_in, feature.side) > 0
     if not has_mate and feature.played_checkmate_ply is not None:
         has_mate = feature.played_checkmate_ply <= config.brilliant_pv_depth_check
     if not has_mate and mover_win_pct_after < config.brilliant_decisive_win_pct:
@@ -1573,8 +1574,7 @@ def _detect_great_precomputed(
             return False
     if (feature.candidate_gap_cp is not None
             and feature.candidate_gap_cp >= config.great_min_candidate_gap_cp
-            and feature.best_mate_in is not None
-            and feature.best_mate_in > 0
+            and mate_for_side(feature.best_mate_in, feature.side) > 0
             and feature.second_mate_in is None):
         return True
     if (feature.candidate_gap_cp is not None
@@ -1637,7 +1637,7 @@ def _detect_miss_precomputed(
         return False
 
     has_concrete_opportunity = False
-    if feature.best_mate_in is not None and feature.best_mate_in > 0:
+    if mate_for_side(feature.best_mate_in, feature.side) > 0:
         has_concrete_opportunity = True
     if not has_concrete_opportunity and feature.best_material_gain_ply is not None:
         has_concrete_opportunity = feature.best_material_gain_ply <= config.miss_best_wins_material_depth

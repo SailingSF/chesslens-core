@@ -220,6 +220,7 @@ class GameAnalyzer:
                 explanation = await self._explainer.generate_narrative(
                     context, priority, full_move_number, color,
                     self._conversation, self._system_prompt,
+                    player_color=player_color,
                     llm_config=self._llm_config,
                 )
                 if is_player_move:
@@ -227,7 +228,7 @@ class GameAnalyzer:
             else:
                 # Add data-only entry to conversation for continuity
                 user_msg = build_move_user_message(
-                    context, priority, full_move_number, color,
+                    context, priority, full_move_number, color, player_color,
                 )
                 self._conversation.append({"role": "user", "content": user_msg})
                 self._conversation.append({

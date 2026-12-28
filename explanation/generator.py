@@ -185,6 +185,7 @@ class ExplanationGenerator:
         priority: PriorityResult,
         skill_level: SkillLevel = "intermediate",
         *,
+        player_color: str | None = None,
         llm_config: LLMConfig | None = None,
         # Legacy params — used when llm_config is not provided
         model: str = DEFAULT_ANTHROPIC_MODEL,
@@ -193,7 +194,7 @@ class ExplanationGenerator:
     ) -> str:
         """Standalone (stateless) explanation for a single position."""
         cfg = llm_config or LLMConfig(model=model, api_key=api_key)
-        prompt = build_game_review_prompt(context, priority, skill_level)
+        prompt = build_game_review_prompt(context, priority, skill_level, player_color)
         return await self._call_llm(
             [{"role": "user", "content": prompt}],
             llm_config=cfg,
@@ -209,6 +210,7 @@ class ExplanationGenerator:
         conversation: list[dict],
         system_prompt: str,
         *,
+        player_color: str = "white",
         llm_config: LLMConfig | None = None,
         # Legacy params
         model: str = DEFAULT_ANTHROPIC_MODEL,
@@ -221,7 +223,7 @@ class ExplanationGenerator:
         subsequent calls see the full history.
         """
         cfg = llm_config or LLMConfig(model=model, api_key=api_key)
-        user_msg = build_move_user_message(context, priority, move_number, color)
+        user_msg = build_move_user_message(context, priority, move_number, color, player_color)
         conversation.append({"role": "user", "content": user_msg})
 
         text = await self._call_llm(

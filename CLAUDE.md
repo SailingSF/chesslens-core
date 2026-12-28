@@ -71,7 +71,7 @@ Providers live in the `PROVIDERS` registry in `config/llm_models.py`; each decla
 **Async.** Accepts assembled context + skill level + LLMConfig, calls the chosen provider, returns a 2-3 sentence explanation. Use `get_explainer()` for the singleton.
 
 ### GameAnalyzer (`game/analyzer.py`)
-Top-level orchestrator: iterates PGN moves, calls engine, assembles context, filters which moves deserve explanations (cp loss threshold + priority escalation), calls the LLM. Skips forced moves and recaptures.
+Top-level orchestrator: iterates PGN moves, calls engine, assembles context, filters which moves deserve explanations (cp loss threshold + priority escalation), calls the LLM. Skips forced moves (one legal option).
 
 ### Chess.com Import (`chesscom/`)
 Optional one-time import of a player's chess.com game history into a local folder (`IMPORTED_GAMES_DIR`, default `imported_games/`, gitignored). `ChessComClient` (`client.py`) calls the public API via async httpx with serial requests + 429 retry; `GameImporter` (`importer.py`) yields per-archive progress events for SSE and keeps `index.json` (metadata + idempotency ledger) updated per archive, so interrupted imports resume and completed past months are never re-fetched. Standard-chess games only; variants and PGN-less games are skipped. `storage.py` resolves filenames exclusively through the index (no client-supplied paths). The Game Review page shows a picker for imported games that fills the PGN textarea — the review pipeline itself is unchanged.
@@ -100,6 +100,9 @@ Services that are expensive to create (engine pool, LLM clients) use module-leve
 These are safe to call from async views.
 
 ## Important Patterns
+
+### White POV inside, player POV outside
+The engine, classifier and `AssembledContext` keep cp, mate and win probability in white's POV; use `mate_for_side` / `_white_pov_to_side_win_pct` to read them for a side. `api/views.py` converts to the player's side in responses, and prompts say whose advantage it is. `player_color` defaults to white for game review and to the side to move for the explorer and chat.
 
 ### SAN before push
 Always compute `board.san(move)` **before** `board.push(move)`. The `san()` method requires the move to be legal in the current board state.

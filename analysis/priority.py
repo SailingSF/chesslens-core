@@ -17,6 +17,7 @@ from typing import Optional
 
 import chess
 
+from analysis.special_moves import mate_for_side
 from chess_engine.service import EngineResult
 
 
@@ -47,11 +48,12 @@ def classify(result: EngineResult, board: Optional[chess.Board] = None) -> Prior
 
     best = candidates[0]
 
-    # CRITICAL: mate threat
-    if best.mate_in is not None and best.mate_in > 0:
+    # CRITICAL: the side to move has a forced mate
+    mate = mate_for_side(best.mate_in, chess.Board(result.fen).turn)
+    if mate > 0:
         return PriorityResult(
             tier=PriorityTier.CRITICAL,
-            trigger=f"forced mate in {best.mate_in}",
+            trigger=f"forced mate in {mate}",
             score_delta=None,
         )
 

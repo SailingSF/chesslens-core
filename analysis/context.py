@@ -110,24 +110,6 @@ def _mate_to_cp(mate_in: Optional[int]) -> Optional[int]:
     return -_MATE_CP_BASE - mate_in * 10
 
 
-# Legacy cp-loss classifier — kept for backward compatibility but no longer
-# used as the primary classification method. EP-based classification is primary.
-def _classify_cp_loss(cp_loss: Optional[int]) -> str:
-    if cp_loss is None:
-        return "unknown"
-    if cp_loss == 0:
-        return "best"
-    if cp_loss <= 10:
-        return "excellent"
-    if cp_loss <= 30:
-        return "good"
-    if cp_loss < 100:
-        return "inaccuracy"
-    if cp_loss < 300:
-        return "mistake"
-    return "blunder"
-
-
 class ContextAssembler:
     def __init__(
         self,

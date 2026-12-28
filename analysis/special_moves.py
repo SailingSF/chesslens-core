@@ -183,6 +183,14 @@ def _pv_has_checkmate(board: chess.Board, pv: list[chess.Move], max_depth: int =
     return False
 
 
+def mate_for_side(mate_in: Optional[int], side: Optional[chess.Color]) -> int:
+    """Convert a white-POV mate score to `side`'s: positive = side mates,
+    negative = side gets mated, 0 = no forced mate."""
+    if mate_in is None:
+        return 0
+    return -mate_in if side == chess.BLACK else mate_in
+
+
 def is_concrete_blunder(
     board_before: chess.Board,
     board_after: chess.Board,
@@ -210,9 +218,8 @@ def is_concrete_blunder(
     c = config or ClassificationConfig()
 
     # Gate 1: allows forced mate
-    if played_candidate is not None and played_candidate.mate_in is not None:
-        if played_candidate.mate_in < 0:
-            return True
+    if played_candidate is not None and mate_for_side(played_candidate.mate_in, side) < 0:
+        return True
 
     # Gate 2: loses material on the move itself
     mat_before = _material_balance(board_before, side)
@@ -308,7 +315,7 @@ def detect_brilliant(
 
     # Condition 6: sacrifice leads to something decisive
     # Check for mate in engine result or in PV positions
-    has_mate = (played_mate_in is not None and played_mate_in > 0)
+    has_mate = mate_for_side(played_mate_in, side) > 0
     if not has_mate:
         has_mate = _pv_has_checkmate(board_after, played_pv, max_depth=c.brilliant_pv_depth_check)
     if not has_mate and mover_win_pct_after < c.brilliant_decisive_win_pct:
@@ -458,8 +465,7 @@ def detect_great(
     if (candidate_gap_cp is not None
             and candidate_gap_cp >= c.great_min_candidate_gap_cp
             and len(candidates) >= 1
-            and candidates[0].mate_in is not None
-            and candidates[0].mate_in > 0):
+            and mate_for_side(candidates[0].mate_in, side_to_move) > 0):
         # Best move leads to mate — check that alternatives don't also mate
         if len(candidates) < 2 or candidates[1].mate_in is None:
             return True
@@ -619,7 +625,7 @@ def _has_concrete_opportunity(
     material win inside the PV, or a win-probability threshold crossing.
     """
     if best_candidate is not None:
-        if best_candidate.mate_in is not None and best_candidate.mate_in > 0:
+        if mate_for_side(best_candidate.mate_in, side) > 0:
             return True
 
         if board_before is not None and best_candidate.pv:
@@ -627,7 +633,7 @@ def _has_concrete_opportunity(
             try:
                 temp.push(best_candidate.move)
                 if _best_move_wins_material(
-                    temp, best_candidate.pv[1:], side or chess.WHITE,
+                    temp, best_candidate.pv[1:], side if side is not None else chess.WHITE,
                     depth=config.miss_best_wins_material_depth,
                 ):
                     return True
@@ -645,7 +651,7 @@ def _best_move_is_forcing(
     True if the best move is a check, capture, or leads to forced mate —
     the tactical-character signal used by Trigger C.
     """
-    if best_candidate.mate_in is not None and best_candidate.mate_in > 0:
+    if mate_for_side(best_candidate.mate_in, board_before.turn) > 0:
         return True
     if board_before.is_capture(best_candidate.move):
         return True

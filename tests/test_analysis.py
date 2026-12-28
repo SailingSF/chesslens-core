@@ -8,15 +8,20 @@ the Anthropic API — engine calls are mocked.
 import chess
 import pytest
 
-from analysis.context import ContextAssembler, _classify_cp_loss, _mate_to_cp
+from analysis.context import ContextAssembler, _mate_to_cp
 from analysis.pawns import analyze_pawns
 from analysis.patterns import detect_tactics
 from analysis.priority import PriorityTier, classify
+from analysis.special_moves import (
+    _best_move_is_forcing,
+    _has_concrete_opportunity,
+    _static_exchange_eval,
+    is_concrete_blunder,
+    is_multi_ply_material_blunder,
+)
+from config.classification import ClassificationConfig
 from tests._engine_result_helpers import make_result
 from chess_engine.service import CandidateMove, EngineResult
-
-
-# --- Helpers ---
 
 
 # --- Priority classifier ---
@@ -46,43 +51,34 @@ def test_priority_strategic():
     assert pr.tier == PriorityTier.STRATEGIC
 
 
-def test_priority_with_board_passes_through():
-    """classify() accepts an optional board argument for capture detection."""
+def test_priority_reports_captures_in_pv():
+    """With a board, a capture in the first three PV plies marks a sharp position."""
     board = chess.Board()
-    result = make_result([(100, None), (40, None)])
-    pr = classify(result, board=board)
-    assert pr.tier == PriorityTier.TACTICAL
+    line = board.copy()
+    pv = [line.push_san(san) for san in ("e4", "d5", "exd5")]
+    other = board.parse_san("d4")
+    result = EngineResult(fen=board.fen(), depth=20, candidates=[
+        CandidateMove(move=pv[0], score_cp=100, mate_in=None, pv=pv),
+        CandidateMove(move=other, score_cp=40, mate_in=None, pv=[other]),
+    ])
+    assert "captures in PV" in classify(result, board=board).trigger
+    assert "captures in PV" not in classify(result).trigger
 
 
-# --- Centipawn loss classification ---
+def test_priority_critical_mate_for_black():
+    result = make_result(
+        [(None, -2), (-50, None)], fen="6k1/5ppp/8/8/8/8/5PPP/6K1 b - - 0 1",
+    )
+    priority = classify(result)
+    assert priority.tier == PriorityTier.CRITICAL
+    assert priority.trigger == "forced mate in 2"
 
-def test_cp_loss_exact_best():
-    assert _classify_cp_loss(0) == "best"
 
-def test_cp_loss_excellent():
-    assert _classify_cp_loss(5) == "excellent"
-
-def test_cp_loss_good():
-    assert _classify_cp_loss(15) == "good"
-    assert _classify_cp_loss(30) == "good"
-
-def test_cp_loss_inaccuracy():
-    assert _classify_cp_loss(50) == "inaccuracy"
-    assert _classify_cp_loss(75) == "inaccuracy"
-    assert _classify_cp_loss(99) == "inaccuracy"
-
-def test_cp_loss_mistake():
-    assert _classify_cp_loss(100) == "mistake"
-    assert _classify_cp_loss(150) == "mistake"
-    assert _classify_cp_loss(250) == "mistake"
-    assert _classify_cp_loss(299) == "mistake"
-
-def test_cp_loss_blunder():
-    assert _classify_cp_loss(300) == "blunder"
-    assert _classify_cp_loss(500) == "blunder"
-
-def test_cp_loss_none():
-    assert _classify_cp_loss(None) == "unknown"
+def test_priority_being_mated_is_not_a_mate_opportunity():
+    result = make_result(
+        [(None, 2), (None, 1)], fen="6k1/5ppp/8/8/8/8/5PPP/6K1 b - - 0 1",
+    )
+    assert classify(result).tier == PriorityTier.STRATEGIC
 
 
 # --- Mate-to-cp conversion ---
@@ -170,19 +166,18 @@ def test_doubled_pawns():
 
 # --- Tactical pattern detection ---
 
-def test_fork_detection():
-    # Knight on e5 forking king on g6 and rook on c6
-    board = chess.Board("2r1k3/8/2r1K3/4N3/8/8/8/8 w - - 0 1")
-    patterns = detect_tactics(board)
-    assert isinstance(patterns, list)
-
-
-def test_pin_detection():
-    # Black bishop pins white knight to white king (Bg4 pins Nf3 to Ke1)
-    board = chess.Board("rnbqkbnr/pppppppp/8/8/6b1/5N2/PPPPPPPP/RNBQKB1R w KQkq - 0 1")
-    patterns = detect_tactics(board)
-    # The pin should be detected (white knight on f3 is pinned by bishop on g4)
-    assert isinstance(patterns, list)
+@pytest.mark.parametrize("pattern,fen,expected", [
+    ("fork", "4k3/8/8/1r3r2/3N4/8/8/4K3 w - - 0 1", True),   # Nd4 hits both rooks
+    ("fork", "4k3/8/8/1r6/3N4/8/8/4K3 w - - 0 1", False),
+    ("pin", "4k3/8/2n5/1B6/8/8/8/4K3 b - - 0 1", True),      # Bb5 pins Nc6 to Ke8
+    ("pin", "4k3/8/2n5/8/B7/8/8/K7 w - - 0 1", False),       # only the mover's pins count
+    ("skewer", "4r1k1/8/8/8/4Q3/8/8/4R1K1 w - - 0 1", True),  # queen in front of rook
+    ("skewer", "4r1k1/8/8/8/4R3/8/8/4Q1K1 w - - 0 1", False),
+    ("discovered attack", "4k3/8/8/8/4N3/8/8/K3R3 w - - 0 1", True),
+    ("discovered attack", "4k3/8/8/8/8/8/8/K3R3 w - - 0 1", False),
+])
+def test_tactic_detection(pattern, fen, expected):
+    assert (pattern in detect_tactics(chess.Board(fen))) is expected
 
 
 def test_back_rank_weakness():
@@ -217,36 +212,23 @@ def test_context_assembler_basic():
     assert ctx.cp_loss_label == "excellent"  # 10cp = excellent
 
 
-def test_threat_narrative_not_empty_when_attacks_exist():
-    """Threat narrative should describe attacks in a non-starting position."""
-    # Rook on e1 attacking king on e8 — clear threat
-    board = chess.Board("4k3/8/8/8/8/8/8/4K1R1 w - - 0 1")
-    assembler = ContextAssembler()
-    moves = list(board.legal_moves)
-    result = EngineResult(
-        fen=board.fen(),
-        depth=20,
-        candidates=[CandidateMove(move=moves[0], score_cp=500, mate_in=None, pv=[moves[0]])],
-    )
-    ctx = assembler.assemble(board, result)
-    # There should be some threats in this position
-    assert isinstance(ctx.threat_narrative, str)
+def test_threat_narrative_names_attacked_pieces():
+    narrate = ContextAssembler()._build_threat_narrative
+    board = chess.Board("6k1/8/2n5/1B6/8/8/8/4K3 w - - 0 1")
+    assert narrate(board) == "Black's knight on c6 is attacked and undefended"
+    assert narrate(chess.Board()) == "No immediate threats detected."
 
 
-def test_piece_activity_structure():
-    board = chess.Board()
-    assembler = ContextAssembler()
-    activity = assembler._piece_activity(board)
-    assert "white_bishop_pair" in activity
-    assert "black_bishop_pair" in activity
-    assert "white_rooks_open_files" in activity
-    assert "white_king_danger" in activity
+def test_piece_activity():
+    board = chess.Board("4k3/pp6/8/3N4/8/8/PP6/2B1KB1R w - - 0 1")
+    activity = ContextAssembler()._piece_activity(board)
+    assert activity["white_bishop_pair"] is True
+    assert activity["black_bishop_pair"] is False
+    assert activity["white_rooks_open_files"] == ["h1"]
+    assert activity["white_knight_outposts"] == ["d5"]
 
 
 # --- Static exchange evaluation & concrete blunder gate ---
-
-from analysis.special_moves import _static_exchange_eval, is_concrete_blunder
-from chess_engine.service import CandidateMove
 
 
 def test_see_wins_undefended_pawn():
@@ -272,23 +254,66 @@ def test_see_clean_piece_win():
     assert see == 3
 
 
-def test_concrete_blunder_does_not_fire_on_undefended_pawn_only():
-    # White pushed pawn e4 — black can win undefended pawn with Nxe4.
-    # This is a one-pawn hang with ep_loss=0; should NOT trigger concrete blunder
-    # (the old 1-ply check would have fired since e4 is undefended).
+def test_concrete_blunder_hanging_pawn_threshold():
+    """By default a hanging pawn is concrete damage; the threshold is configurable."""
     board_before = chess.Board("4k3/8/5n2/8/8/4P3/8/4K3 w - - 0 1")
     move = board_before.parse_san("e4")
     board_after = board_before.copy()
     board_after.push(move)
     played = CandidateMove(move=move, score_cp=0, mate_in=None, pv=[move])
-    # With SEE threshold >=2 (default is 1 — a pawn hang still fires), set
-    # ep_loss small so gate 4 doesn't interfere.
-    from config.classification import ClassificationConfig
-    cfg = ClassificationConfig(blunder_min_hanging_see=2)
+    args = (board_before, board_after, move, played, chess.WHITE)
+    assert is_concrete_blunder(*args, ep_loss=0.15)
     assert not is_concrete_blunder(
-        board_before, board_after, move, played, chess.WHITE,
-        ep_loss=0.15, config=cfg,
+        *args, ep_loss=0.15, config=ClassificationConfig(blunder_min_hanging_see=2),
     )
+
+
+@pytest.mark.parametrize("side,mate_in,expected", [
+    (chess.WHITE, -2, True),
+    (chess.WHITE, 2, False),
+    (chess.BLACK, 2, True),
+    (chess.BLACK, -2, False),
+])
+def test_allowing_forced_mate_is_a_concrete_blunder(side, mate_in, expected):
+    """mate_in is white-POV, so White is mated when negative, Black when positive."""
+    board = chess.Board("6k1/5ppp/8/8/8/8/5PPP/6K1 w - - 0 1")
+    board.turn = side
+    move = board.parse_san("h3" if side == chess.WHITE else "h6")
+    after = board.copy()
+    after.push(move)
+    played = CandidateMove(move=move, score_cp=None, mate_in=mate_in, pv=[move])
+    assert is_concrete_blunder(board, after, move, played, side, ep_loss=0.2) is expected
+
+
+@pytest.mark.parametrize("side,mate_in,expected", [
+    (chess.WHITE, 3, True), (chess.WHITE, -3, False),
+    (chess.BLACK, -3, True), (chess.BLACK, 3, False),
+])
+def test_forced_mate_is_an_opportunity_only_for_the_side_giving_it(side, mate_in, expected):
+    board = chess.Board()
+    board.turn = side
+    quiet = board.parse_san("a3" if side == chess.WHITE else "a6")
+    best = CandidateMove(move=quiet, score_cp=None, mate_in=mate_in, pv=[quiet])
+    assert _best_move_is_forcing(best, board) is expected
+    assert _has_concrete_opportunity(best, board, 0.5, side, ClassificationConfig()) is expected
+
+
+@pytest.mark.parametrize("mirrored", [False, True])
+def test_winning_material_is_an_opportunity_for_either_colour(mirrored):
+    """Qb3 then Qxd5 wins a rook, whichever side is doing it."""
+    board = chess.Board("6k1/5ppp/8/3r4/8/3Q4/5PPP/6K1 w - - 0 1")
+    pv = [chess.Move.from_uci(uci) for uci in ("d3b3", "h7h6", "b3d5")]
+    if mirrored:
+        board = board.mirror()
+        pv = [chess.Move(chess.square_mirror(m.from_square), chess.square_mirror(m.to_square))
+              for m in pv]
+
+    def is_opportunity(line):
+        best = CandidateMove(move=pv[0], score_cp=0, mate_in=None, pv=line)
+        return _has_concrete_opportunity(best, board, 0.5, board.turn, ClassificationConfig())
+
+    assert is_opportunity(pv) is True
+    assert is_opportunity(pv[:2]) is False
 
 
 def test_concrete_blunder_fires_on_hanging_piece():
@@ -305,8 +330,6 @@ def test_concrete_blunder_fires_on_hanging_piece():
 
 
 # --- Multi-ply material blunder promotion ---
-
-from analysis.special_moves import is_multi_ply_material_blunder
 
 
 def test_multi_ply_blunder_fires_when_played_pv_loses_material_best_avoids():
@@ -363,24 +386,12 @@ def test_multi_ply_blunder_does_not_fire_when_best_also_loses_material():
 
 # --- High-Elo good→inaccuracy boundary ---
 
-def test_elo_high_good_to_inaccuracy_fires_at_threshold():
-    """At Elo>=2100 with EP loss in the 0.035-0.05 band, 'good' tightens to 'inaccuracy'."""
-    board = chess.Board()
-    moves = list(board.legal_moves)
-    # Construct an engine result where the played move is rank-2 with ~30cp loss.
-    # 30cp at Elo 2200 maps to EP loss in the good band.
-    result = EngineResult(
-        fen=board.fen(),
-        depth=20,
-        candidates=[
-            CandidateMove(move=moves[0], score_cp=20, mate_in=None, pv=[moves[0]]),
-            CandidateMove(move=moves[1], score_cp=-30, mate_in=None, pv=[moves[1]]),
-            CandidateMove(move=moves[2], score_cp=-50, mate_in=None, pv=[moves[2]]),
-        ],
-    )
-    assembler = ContextAssembler()
-    ctx_low = assembler.assemble(board, result, played_move=moves[1], player_elo=1200)
-    ctx_high = assembler.assemble(board, result, played_move=moves[1], player_elo=2200)
-    # Same position + same played move; Elo gates the high-Elo override.
-    if ctx_low.cp_loss_label == "good":
-        assert ctx_high.cp_loss_label == "inaccuracy"
+def test_high_elo_tightens_good_to_inaccuracy():
+    """From 2100 up, a loss near the top of the `good` band becomes an inaccuracy."""
+    result = make_result([(20, None), (-10, None)])
+    played = result.candidates[1].move
+    labels = [
+        ContextAssembler().assemble(chess.Board(), result, played, player_elo=elo).cp_loss_label
+        for elo in (2099, 2100)
+    ]
+    assert labels == ["good", "inaccuracy"]

@@ -626,11 +626,11 @@ a:hover { color: var(--amber-hot); }
     color: var(--paper-faint);
 }
 .analyze-form {
-    display: flex; gap: 12px;
+    display: flex; flex-wrap: wrap; gap: 12px;
     align-items: flex-end;
     margin-bottom: 20px;
 }
-.analyze-form-field { flex: 1; }
+.analyze-form-field { flex: 1 1 160px; }
 .explorer-empty {
     text-align: center;
     padding: 48px 0;

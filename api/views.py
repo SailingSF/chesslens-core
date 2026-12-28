@@ -146,14 +146,31 @@ async def models_list(request):
     return JsonResponse({"models": models, "default_model": pick_default(provider, models)})
 
 
+def _for_player(value: int | None, player_color: str) -> int | None:
+    """Flip a white-POV cp or mate score so positive is good for the player."""
+    return -value if value is not None and player_color == "black" else value
+
+
+def _win_pct_for_player(win_pct: float | None, player_color: str) -> float | None:
+    if win_pct is None:
+        return None
+    return round(1 - win_pct if player_color == "black" else win_pct, 4)
+
+
+def _explorer_player_color(data: dict, board: chess.Board) -> str:
+    """The colour the user is exploring as; the side to move unless they say."""
+    return data.get("player_color") or ("white" if board.turn else "black")
+
+
 @csrf_exempt
 @require_POST
 async def game_review(request):
     """
     Submit a PGN and stream analysis results via SSE.
 
-    Request body: {"pgn": "...", "skill_level": "intermediate"}
-    Response: text/event-stream with MoveAnalysis JSON objects
+    Request body: {"pgn": "...", "skill_level": "intermediate", "player_color": "black"}
+    Response: text/event-stream with MoveAnalysis JSON objects. eval_cp, mate_in and
+    win_pct_* are from player_color's side: higher is better for the player.
     """
     body = _parse_json_body(request)
     if body is None:
@@ -189,8 +206,12 @@ async def game_review(request):
                 "color": move_analysis.color,
                 "move_san": move_analysis.context.played_move_san,
                 "fen": move_analysis.context.fen,
-                "eval_cp": move_analysis.context.best_move_cp,
-                "mate_in": move_analysis.context.mate_in,
+                "eval_cp": _for_player(move_analysis.context.best_move_cp, player_color),
+                "mate_in": _for_player(move_analysis.context.mate_in, player_color),
+                "win_pct_before": _win_pct_for_player(
+                    move_analysis.context.win_pct_before, player_color),
+                "win_pct_after": _win_pct_for_player(
+                    move_analysis.context.win_pct_after, player_color),
                 "cp_loss": move_analysis.context.played_move_cp_loss,
                 "cp_loss_label": move_analysis.context.cp_loss_label,
                 "priority_tier": move_analysis.priority.tier.value,
@@ -211,8 +232,9 @@ async def position_explorer(request):
     """
     Analyze a single FEN position.
 
-    Request body: {"fen": "...", "skill_level": "intermediate", "question": "optional"}
+    Request body: {"fen": "...", "skill_level": "intermediate", "player_color": "optional"}
     Response: {"explanation": "...", "priority_tier": "...", "best_move": "..."}
+    Scores and win_pct are from player_color's side (default: the side to move).
     """
     body = _parse_json_body(request)
     if body is None:
@@ -237,18 +259,28 @@ async def position_explorer(request):
     context = _assembler.assemble(board, result)
     priority = classify(result, board=board)
 
-    candidates = format_candidates(board, result)
+    player_color = _explorer_player_color(data, board)
+    candidates = [
+        {**c, "cp": _for_player(c["cp"], player_color),
+         "mate_in": _for_player(c["mate_in"], player_color)}
+        for c in format_candidates(board, result)
+    ]
 
     llm_config = _build_llm_config(request, data)
     explainer = get_explainer()
-    explanation = await explainer.generate(context, priority, skill_level, llm_config=llm_config)
+    explanation = await explainer.generate(
+        context, priority, skill_level, player_color=player_color, llm_config=llm_config,
+    )
 
     return JsonResponse({
         "explanation": explanation,
         "priority_tier": priority.tier.value,
         "best_move": context.best_move_san,
         "pv": context.pv_san,
-        "cp": context.best_move_cp,
+        "player_color": player_color,
+        "cp": _for_player(context.best_move_cp, player_color),
+        "mate_in": _for_player(context.mate_in, player_color),
+        "win_pct": _win_pct_for_player(context.win_pct_before, player_color),
         "candidates": candidates,
         "opening": context.opening_name,
         "eco": context.eco_code,
@@ -291,7 +323,9 @@ async def position_chat(request):
     context = _assembler.assemble(board, result)
     candidates = format_candidates(board, result)
     position_context = format_position_context(context, candidates, board)
-    system = build_chat_system_prompt(skill_level, position_context)
+    system = build_chat_system_prompt(
+        skill_level, position_context, _explorer_player_color(data, board),
+    )
 
     llm_config = _build_llm_config(request, data)
     chat_result = await get_chat_agent().run(

@@ -151,6 +151,7 @@ document.addEventListener('DOMContentLoaded', () => {
     let currentIndex = -1;
     let startFen = 'start';
     let orientation = 'white';
+    let playerColor = 'white';  // side the current analysis is for; evals are from this side
 
     const form = document.getElementById('review-form');
     const btn = document.getElementById('analyze-btn');
@@ -193,7 +194,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 color: (i % 2 === 0) ? 'white' : 'black',
                 index: i,
                 isForced,
-                evalCp: null, mateIn: null, cpLoss: null, cpLossLabel: null,
+                evalCp: null, mateIn: null, winBefore: null, winAfter: null, cpLoss: null, cpLossLabel: null,
                 priorityTier: null, explanation: null, analyzed: false,
             });
         }
@@ -278,8 +279,9 @@ document.addEventListener('DOMContentLoaded', () => {
         ctx.fillStyle = 'rgba(90, 84, 70, 0.8)';
         ctx.font = '9px "IBM Plex Sans", sans-serif';
         ctx.textAlign = 'left';
-        ctx.fillText('White', 5, 10);
-        ctx.fillText('Black', 5, H - 3);
+        // The player's side is always up.
+        ctx.fillText(playerColor === 'black' ? 'Black (you)' : 'White (you)', 5, 10);
+        ctx.fillText(playerColor === 'black' ? 'White' : 'Black', 5, H - 3);
     }
 
     evalCanvas.parentElement.addEventListener('click', (e) => {
@@ -362,7 +364,13 @@ document.addEventListener('DOMContentLoaded', () => {
         let html = '<div class="expl-header">';
         html += `<span class="expl-move">${pos.moveNumber}${pos.color === 'black' ? '…' : '.'} ${pos.san}</span>`;
         if (badge) html += ` <span class="badge badge-${badge.cls}">${badge.text}</span>`;
-        if (pos.analyzed && pos.cpLoss !== null) html += ` <span class="expl-cp">${pos.cpLoss} cp</span>`;
+        const stats = [];
+        if (pos.winBefore !== null && pos.winAfter !== null) {
+            const pct = w => Math.round(w * 100) + '%';
+            stats.push(`Your expected win ${pct(pos.winBefore)} → ${pct(pos.winAfter)}`);
+        }
+        if (pos.analyzed && pos.cpLoss !== null) stats.push(`${pos.cpLoss} cp lost`);
+        if (stats.length) html += ` <span class="expl-cp">${stats.join(' · ')}</span>`;
         html += '</div>';
 
         if (pos.explanation) {
@@ -429,7 +437,8 @@ document.addEventListener('DOMContentLoaded', () => {
         btn.setAttribute('aria-busy', 'true');
         btn.textContent = 'Analyzing…';
 
-        orientation = document.getElementById('color-select').value;
+        playerColor = document.getElementById('color-select').value;
+        orientation = playerColor;
 
         container.hidden = false;
         summaryEl.hidden = true;
@@ -447,7 +456,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 body: JSON.stringify({
                     pgn: pgn,
                     skill_level: document.getElementById('skill-select').value,
-                    player_color: document.getElementById('color-select').value,
+                    player_color: playerColor,
                     engine_id: document.getElementById('engine-select').value || undefined,
                 }),
             });
@@ -478,6 +487,8 @@ document.addEventListener('DOMContentLoaded', () => {
                     if (match) {
                         match.evalCp = data.eval_cp;
                         match.mateIn = data.mate_in;
+                        match.winBefore = data.win_pct_before;
+                        match.winAfter = data.win_pct_after;
                         match.cpLoss = data.cp_loss;
                         match.cpLossLabel = data.cp_loss_label;
                         match.priorityTier = data.priority_tier;

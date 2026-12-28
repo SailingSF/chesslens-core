@@ -53,6 +53,14 @@
     <div>
         <form id="position-form" class="analyze-form">
             <div class="analyze-form-field">
+                <label class="app-label" for="color-select">Playing as</label>
+                <select id="color-select" class="app-select">
+                    <option value="" selected>Side to move</option>
+                    <option value="white">White</option>
+                    <option value="black">Black</option>
+                </select>
+            </div>
+            <div class="analyze-form-field">
                 <label class="app-label" for="skill-select">Explanation level</label>
                 <select id="skill-select" class="app-select">
                     <option value="beginner">Beginner</option>
@@ -69,7 +77,7 @@
 
         <div id="result-card" hidden>
             <div class="analysis-header">
-                <span class="analysis-header-label">Engine Analysis</span>
+                <span class="analysis-header-label">Engine Analysis<span id="res-perspective"></span></span>
                 <span class="analysis-header-meta" id="res-opening"></span>
             </div>
             <div class="candidates-list" id="candidates-list"></div>
@@ -172,7 +180,15 @@ document.addEventListener('DOMContentLoaded', () => {
 
     document.getElementById('flip-btn').addEventListener('click', () => board.flip());
 
+    // The player's side sits at the bottom of the board.
+    const colorSelect = document.getElementById('color-select');
+    function orientBoard() {
+        board.orientation(colorSelect.value || (currentTurn === 'b' ? 'black' : 'white'));
+    }
+    colorSelect.addEventListener('change', orientBoard);
+
     function updateTurnButtons() {
+        orientBoard();
         document.getElementById('turn-white').classList.toggle('active', currentTurn === 'w');
         document.getElementById('turn-black').classList.toggle('active', currentTurn === 'b');
     }
@@ -196,6 +212,7 @@ document.addEventListener('DOMContentLoaded', () => {
     // ---- Chat state ----
     let currentFen = null;
     let currentSkill = 'intermediate';
+    let currentColor = null;
     let chatMessages = [];
 
     function renderMarkdown(el, text) {
@@ -256,6 +273,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 body: JSON.stringify({
                     fen: currentFen,
                     skill_level: currentSkill,
+                    player_color: currentColor,
                     messages: chatMessages,
                     engine_id: document.getElementById('engine-select').value || undefined,
                 }),
@@ -293,7 +311,8 @@ document.addEventListener('DOMContentLoaded', () => {
     });
 
     function formatEval(cp, mateIn) {
-        if (mateIn !== null && mateIn !== undefined) return 'M' + Math.abs(mateIn);
+        // Scores arrive from the player's side: negative is bad for them.
+        if (mateIn !== null && mateIn !== undefined) return (mateIn < 0 ? '-M' : 'M') + Math.abs(mateIn);
         if (cp === null || cp === undefined) return '?';
         const sign = cp >= 0 ? '+' : '';
         return sign + (cp / 100).toFixed(2);
@@ -346,6 +365,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 body: JSON.stringify({
                     fen,
                     skill_level: level,
+                    player_color: colorSelect.value || undefined,
                     engine_id: document.getElementById('engine-select').value || undefined,
                 }),
             });
@@ -358,6 +378,10 @@ document.addEventListener('DOMContentLoaded', () => {
             openingEl.textContent = data.opening ? (data.eco + ' · ' + data.opening) : '';
             document.getElementById('res-level').textContent = level.charAt(0).toUpperCase() + level.slice(1);
 
+            document.getElementById('res-perspective').textContent =
+                ' · for ' + (data.player_color === 'black' ? 'Black' : 'White') +
+                (data.win_pct === null ? '' : ' · expected win ' + Math.round(data.win_pct * 100) + '%');
+
             renderCandidates(data.candidates || []);
 
             const explEl = document.getElementById('res-explanation');
@@ -367,11 +391,13 @@ document.addEventListener('DOMContentLoaded', () => {
             // Anchor the chat to this freshly analyzed position.
             currentFen = fen;
             currentSkill = level;
+            currentColor = data.player_color;
             resetChat();
         } catch (err) {
             document.getElementById('candidates-list').innerHTML = '';
             document.getElementById('res-explanation').textContent = 'Error: ' + err.message;
             document.getElementById('res-opening').textContent = '';
+            document.getElementById('res-perspective').textContent = '';
             document.getElementById('res-level').textContent = '';
             card.hidden = false;
         } finally {

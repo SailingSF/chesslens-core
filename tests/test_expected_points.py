@@ -10,12 +10,10 @@ Covers:
   - Integration with ContextAssembler
 """
 
-import math
-
 import chess
 import pytest
 
-from analysis.context import AssembledContext, ContextAssembler, _classify_cp_loss, _mate_to_cp
+from analysis.context import AssembledContext, ContextAssembler
 from analysis.expected_points import (
     SigmoidWDLProvider,
     StockfishNativeWDLProvider,
@@ -35,11 +33,6 @@ from analysis.special_moves import (
 from tests._engine_result_helpers import make_result, make_result_with_wdl
 from chess_engine.service import CandidateMove, EngineResult
 from config.classification import ClassificationConfig
-
-
-# ---------------------------------------------------------------------------
-# Helpers
-# ---------------------------------------------------------------------------
 
 
 # ===========================================================================
@@ -97,25 +90,17 @@ class TestSigmoidProvider:
         assert provider.get_win_pct(cp=5000) == pytest.approx(1.0, abs=0.01)
         assert provider.get_win_pct(cp=-5000) == pytest.approx(0.0, abs=0.01)
 
-    def test_elo_scaling_steeper_at_high_elo(self):
-        """Higher Elo should give steeper curve (more extreme win_pct for same cp)."""
-        provider = SigmoidWDLProvider()
-        wp_800 = provider.get_win_pct(cp=150, elo=800)
-        wp_2200 = provider.get_win_pct(cp=150, elo=2200)
-        # Higher Elo should convert +150cp to higher win probability
-        assert wp_2200 > wp_800
-
-    def test_elo_scaling_factor_values(self):
-        """Check scaling factor at representative Elo values for current config.
-
-        Defaults: floor=0.85, range=0.6, steep=0.008, midpoint=1500.
-        factor(elo) = 0.85 + 0.6 * sigmoid(0.008 * (elo - 1500))
-        """
-        provider = SigmoidWDLProvider()
-        assert provider._elo_scaling_factor(800) == pytest.approx(0.852, abs=0.01)
-        assert provider._elo_scaling_factor(1500) == pytest.approx(1.150, abs=0.01)
-        assert provider._elo_scaling_factor(2200) == pytest.approx(1.448, abs=0.01)
-        assert provider._elo_scaling_factor(2800) == pytest.approx(1.450, abs=0.01)
+    def test_elo_scaling_curve_shape(self):
+        """Steepness rises with Elo from `floor` to `floor + range`, halfway at
+        the midpoint. Uses its own config: the shipped values are retuned
+        against chess.com data, and the corpus test guards those."""
+        provider = SigmoidWDLProvider(ClassificationConfig(
+            elo_scale_floor=0.8, elo_scale_range=0.4,
+            elo_scale_steepness=0.01, elo_scale_midpoint=1600,
+        ))
+        assert provider._elo_scaling_factor(0) == pytest.approx(0.8, abs=1e-3)
+        assert provider._elo_scaling_factor(1600) == pytest.approx(1.0)
+        assert provider._elo_scaling_factor(3200) == pytest.approx(1.2, abs=1e-3)
 
     def test_no_elo_uses_base_curve(self):
         """Without Elo, scaling factor should be 1.0 (base curve)."""
@@ -165,6 +150,11 @@ class TestNativeWDLProvider:
 # ===========================================================================
 
 class TestResolveProvider:
+    def test_elo_forces_sigmoid_even_with_wdl(self):
+        """Native WDL is engine-vs-engine, so rated games use the human curve."""
+        result = make_result_with_wdl([(100, None, 600, 300, 100)])
+        assert isinstance(resolve_provider(result, player_elo=1500), SigmoidWDLProvider)
+
     def test_selects_native_when_wdl_present(self):
         result = make_result_with_wdl([(100, None, 600, 300, 100)])
         provider = resolve_provider(result)
@@ -252,7 +242,7 @@ class TestEPContextAware:
         wp_after = provider.get_win_pct(cp=-30)
         ep_loss = wp_before - wp_after
         label = classify_ep_loss(ep_loss)
-        assert label in ("inaccuracy", "mistake", "good")
+        assert label == "inaccuracy"
 
     def test_elo_800_advantage_less_winning(self):
         """US-2: +150cp at Elo 800 should be less winning than at Elo 2200."""
@@ -260,26 +250,8 @@ class TestEPContextAware:
         wp_800 = provider.get_win_pct(cp=150, elo=800)
         wp_2200 = provider.get_win_pct(cp=150, elo=2200)
         assert wp_2200 > wp_800
-        # Theme-5 tuned range (0.6) spreads the conversion substantially:
-        # factor(800)≈0.85 → +150cp reads as a modest edge, factor(2200)≈1.45
-        # → same cp reads as clearly winning.
-        assert 0.55 < wp_800 < 0.65
-        assert 0.65 < wp_2200 < 0.75
-
-
-# ===========================================================================
-# Legacy CP-Loss Classification (backward compat)
-# ===========================================================================
-
-class TestLegacyCPLoss:
-    def test_still_works(self):
-        assert _classify_cp_loss(0) == "best"
-        assert _classify_cp_loss(5) == "excellent"
-        assert _classify_cp_loss(15) == "good"
-        assert _classify_cp_loss(50) == "inaccuracy"
-        assert _classify_cp_loss(100) == "mistake"
-        assert _classify_cp_loss(300) == "blunder"
-        assert _classify_cp_loss(None) == "unknown"
+        # The same edge is modest for a beginner and clearly winning for an expert.
+        assert 0.5 < wp_800 < 0.65 < wp_2200 < 0.8
 
 
 # ===========================================================================
@@ -287,151 +259,86 @@ class TestLegacyCPLoss:
 # ===========================================================================
 
 class TestBrilliantDetection:
-    def _make_board_with_queen_sac(self):
-        """
-        Position where white can sacrifice the queen.
-        White: Kh1, Qd1, Rd3 — Black: Kg8, Rb8, pawns
-        After Qxd7 (hypothetical queen sac), white loses queen material.
-        """
-        # Simplified: use a position where white has queen+rook vs rook
-        # and a move sacrifices the queen
-        return chess.Board("1r4k1/3Q4/8/8/8/3R4/8/7K w - - 0 1")
+    """Rules of `detect_brilliant` in isolation.
 
-    def test_brilliant_queen_sac_positive(self):
-        """Queen sacrifice that is best move, decisive, no material recovery."""
-        board = chess.Board("1r4k1/3Q4/8/8/8/3R4/8/7K w - - 0 1")
-        # Qd7-d8 would be a capture, let's use a more controlled setup
-        # White sacs queen: after the move, material drops by 9 points
-        # We'll test the detection function directly with crafted values
+    `AFTER` removes the queen by hand, because that is the only input the
+    detector accepts as a sacrifice. No legal move produces it: see
+    `test_real_queen_sacrifice_is_brilliant`.
+    """
 
-        board_before = chess.Board("r1b1k2r/pppp1ppp/2n2n2/2b1Q3/2B1P3/8/PPPP1PPP/RNB1K1NR w KQkq - 0 1")
-        # Simulate queen sac: Qxc5 (queen takes bishop = trade, not sacrifice)
-        # Instead, let's test with mock values for a true sacrifice scenario
+    BEFORE = chess.Board("6k1/5ppp/8/8/8/3Q4/5PPP/6K1 w - - 0 1")
+    AFTER = chess.Board("6k1/5ppp/8/8/8/8/5PPP/6K1 b - - 0 1")
 
-        # Direct function test with favorable conditions
-        board_after = board_before.copy()
-        move = list(board_before.legal_moves)[0]  # any move for structure
-        board_after.push(move)
-
-        result = detect_brilliant(
-            board_before=board_before,
-            board_after=chess.Board("r1b1k2r/pppp1ppp/2n2n2/2b5/2B1P3/8/PPPP1PPP/RNB1K1NR b KQkq - 0 1"),  # queen gone
-            move=move,
-            ep_loss=0.0,
-            win_pct_before=0.55,
-            win_pct_after=0.70,
-            played_pv=[],
-            played_mate_in=None,
-            side=chess.WHITE,
-            elo=1500,
+    def _detect(self, **overrides):
+        args = dict(
+            board_before=self.BEFORE, board_after=self.AFTER,
+            move=chess.Move.from_uci("d3d8"), ep_loss=0.0,
+            win_pct_before=0.55, win_pct_after=0.70,
+            played_pv=[], played_mate_in=None, side=chess.WHITE, elo=1500,
         )
-        # This specific board transition may not show a 5+ material drop
-        # since _is_heavy_piece_sacrifice checks actual material difference.
-        # The important thing is the logic flow — tested more precisely below.
+        return detect_brilliant(**{**args, **overrides})
 
-    def test_brilliant_rejected_small_sacrifice(self):
-        """Minor piece sacrifice at Elo >= 1200 should not be brilliant."""
-        config = ClassificationConfig()
-        board = chess.Board()
-        board_after = chess.Board()  # same material → no sacrifice
-        move = list(board.legal_moves)[0]
+    def test_decisive_queen_sacrifice(self):
+        assert self._detect() is True
 
-        result = detect_brilliant(
-            board_before=board, board_after=board_after, move=move,
-            ep_loss=0.0, win_pct_before=0.55, win_pct_after=0.70,
-            played_pv=[], played_mate_in=None, side=chess.WHITE,
-            elo=1500, config=config,
+    @pytest.mark.parametrize("overrides", [
+        pytest.param({"board_after": BEFORE}, id="nothing sacrificed"),
+        pytest.param({"ep_loss": 0.05}, id="not the best move"),
+        pytest.param({"win_pct_before": 0.95}, id="already winning"),
+        pytest.param({"win_pct_after": 0.55}, id="not decisive"),
+        pytest.param({"win_pct_after": 0.30, "played_mate_in": 3}, id="losing afterwards"),
+    ])
+    def test_rejected(self, overrides):
+        assert self._detect(**overrides) is False
+
+    def test_mate_counts_as_decisive(self):
+        assert self._detect(win_pct_after=0.55, played_mate_in=3) is True
+
+    def test_rejected_when_material_is_recovered(self):
+        """Black takes a knight too, but promoting next move wins it all back."""
+        boards = dict(
+            board_before=chess.Board("2r3k1/P4ppp/8/8/8/3Q4/2N2PPP/6K1 w - - 0 1"),
+            board_after=chess.Board("2r3k1/P4ppp/8/8/8/8/2N2PPP/6K1 b - - 0 1"),
         )
-        assert result is False  # no material sacrificed
+        capture, promotion = chess.Move.from_uci("c8c2"), chess.Move.from_uci("a7a8q")
+        assert self._detect(**boards, played_pv=[capture]) is True
+        assert self._detect(**boards, played_pv=[capture, promotion]) is False
 
-    def test_brilliant_rejected_already_winning(self):
-        """Sacrifice in already winning position should not be brilliant."""
-        config = ClassificationConfig()
-        board = chess.Board()
-        move = list(board.legal_moves)[0]
+    def test_minor_piece_sacrifice_counts_only_at_low_elo(self):
+        before = chess.Board("6k1/5ppp/8/8/8/3N4/5PPP/6K1 w - - 0 1")
+        assert self._detect(board_before=before, elo=1000) is True
+        assert self._detect(board_before=before, elo=1500) is False
 
-        result = detect_brilliant(
-            board_before=board, board_after=board, move=move,
-            ep_loss=0.0, win_pct_before=0.95, win_pct_after=0.90,
-            played_pv=[], played_mate_in=None, side=chess.WHITE,
-            elo=2000, config=config,
-        )
-        assert result is False
+    def test_respects_configured_low_elo_win_before_cap(self):
+        config = ClassificationConfig(brilliant_low_elo_max_win_pct_before=0.80)
+        assert self._detect(win_pct_before=0.85, elo=1400) is True
+        assert self._detect(win_pct_before=0.85, elo=1400, config=config) is False
 
-    def test_brilliant_rejected_non_decisive(self):
-        """Sacrifice leading to only slight edge should not be brilliant."""
-        config = ClassificationConfig()
-        board = chess.Board()
-        move = list(board.legal_moves)[0]
-
-        result = detect_brilliant(
-            board_before=board, board_after=board, move=move,
-            ep_loss=0.0, win_pct_before=0.55, win_pct_after=0.45,
-            played_pv=[], played_mate_in=None, side=chess.WHITE,
-            elo=1500, config=config,
-        )
-        assert result is False  # win_pct_after < 0.60 and no mate
-
-    def test_brilliant_rejected_not_best_move(self):
-        """Move that loses significant EP should not be brilliant."""
-        config = ClassificationConfig()
-        board = chess.Board()
-        move = list(board.legal_moves)[0]
-
-        result = detect_brilliant(
-            board_before=board, board_after=board, move=move,
-            ep_loss=0.05, win_pct_before=0.55, win_pct_after=0.70,
-            played_pv=[], played_mate_in=None, side=chess.WHITE,
-            config=config,
-        )
-        assert result is False  # ep_loss > 0.02 tolerance
-
-    def test_brilliant_respects_configured_low_elo_win_before_cap(self):
-        """Lower-Elo brilliant filter should use the config, not a hard-coded 0.90."""
-        board_before = chess.Board("r1b1k2r/pppp1ppp/2n2n2/2b1Q3/2B1P3/8/PPPP1PPP/RNB1K1NR w KQkq - 0 1")
-        board_after = chess.Board("r1b1k2r/pppp1ppp/2n2n2/2b5/2B1P3/8/PPPP1PPP/RNB1K1NR b KQkq - 0 1")
-        move = list(board_before.legal_moves)[0]
-        config = ClassificationConfig(
-            brilliant_low_elo_max_win_pct_before=0.80,
-            brilliant_low_elo_max_win_pct_threshold=1500,
-        )
-
-        result = detect_brilliant(
-            board_before=board_before,
-            board_after=board_after,
-            move=move,
-            ep_loss=0.0,
-            win_pct_before=0.85,
-            win_pct_after=0.70,
-            played_pv=[],
-            played_mate_in=None,
-            side=chess.WHITE,
-            elo=1400,
-            config=config,
-        )
-        assert result is False
-
-    def test_brilliant_normalizes_black_pov(self):
-        """Black sacrifices should use black's winning chances, not white POV."""
-        config = ClassificationConfig()
-        board_before = chess.Board("4k3/8/8/8/8/8/8/r2qK2r b - - 0 1")
-        board_after = chess.Board("4k3/8/8/8/8/8/8/r3K2r w - - 0 2")
-        move = chess.Move.from_uci("d1d2")
-
-        result = detect_brilliant(
-            board_before=board_before,
-            board_after=board_after,
-            move=move,
-            ep_loss=0.0,
-            win_pct_before=0.45,  # white POV => black already better
-            win_pct_after=0.30,   # white POV => black clearly winning
-            played_pv=[],
-            played_mate_in=None,
+    def test_normalizes_black_pov(self):
+        """Win probabilities arrive in white's POV; Black's chances are the inverse."""
+        black = dict(
+            board_before=self.BEFORE.mirror(), board_after=self.AFTER.mirror(),
             side=chess.BLACK,
-            elo=1800,
-            config=config,
         )
-        assert result is True
+        assert self._detect(**black, win_pct_before=0.45, win_pct_after=0.30) is True
+        assert self._detect(**black, win_pct_before=0.45, win_pct_after=0.70) is False
+        # Not decisive on points, so the mate has to be Black's.
+        close = dict(**black, win_pct_before=0.45, win_pct_after=0.45)
+        assert self._detect(**close, played_mate_in=-3) is True
+        assert self._detect(**close, played_mate_in=3) is False
+
+    @pytest.mark.xfail(strict=True, reason=(
+        "Known bug: detect_brilliant compares the mover's own material before and "
+        "after their own move, which never drops, so no real move is ever brilliant"
+    ))
+    def test_real_queen_sacrifice_is_brilliant(self):
+        board = chess.Board("6k1/5ppp/8/8/8/3Q4/5PPP/6K1 w - - 0 1")
+        sac = board.parse_san("Qxh7+")
+        pv = [sac, chess.Move.from_uci("g8h7")]
+        result = EngineResult(fen=board.fen(), depth=20, candidates=[
+            CandidateMove(move=sac, score_cp=250, mate_in=None, pv=pv),
+        ])
+        assert ContextAssembler().assemble(board, result, sac).cp_loss_label == "brilliant"
 
 
 class TestPVCheckmate:
@@ -625,6 +532,59 @@ class TestGreatMoveDetection:
         assert result is True
 
 
+    # Opponent erred last move; a strong reply that isn't the only move.
+    def _detect(self, **overrides):
+        board = chess.Board()
+        moves = list(board.legal_moves)
+        args = dict(
+            ep_loss=0.0, win_pct_before=0.50, win_pct_after=0.60,
+            candidates=[CandidateMove(move=m, score_cp=0, mate_in=None, pv=[m]) for m in moves[:2]],
+            provider=SigmoidWDLProvider(), board=board, move=moves[0],
+            is_engine_top=True, candidate_gap_cp=300,
+        )
+        return detect_great(**{**args, **overrides})
+
+    def test_requires_engine_top_move(self):
+        assert self._detect() is True
+        assert self._detect(is_engine_top=False) is False
+
+    def test_recapture_is_not_great(self):
+        board = chess.Board()
+        for san in ("e4", "d5", "exd5"):
+            board.push_san(san)
+        assert self._detect(board=board, move=board.parse_san("Qxd5")) is False
+        assert self._detect(board=board, move=board.parse_san("Nf6")) is True
+
+    def test_forced_check_response_is_not_great(self):
+        few = chess.Board("k7/8/8/8/8/3B4/6PP/r6K w - - 0 1")  # Bf1 or Bb1 only
+        assert few.is_check() and few.legal_moves.count() <= 3
+        assert self._detect(board=few, move=few.parse_san("Bf1")) is False
+        many = chess.Board("k7/8/8/8/8/3BR3/8/r6K w - - 0 1")
+        assert many.is_check() and many.legal_moves.count() > 3
+        assert self._detect(board=many, move=many.parse_san("Bf1")) is True
+
+    def test_punishing_a_blunder_needs_a_smaller_gap(self):
+        prev = self._make_prev_context(0.25)
+        prev.cp_loss_label = "blunder"
+        assert self._detect(candidate_gap_cp=120) is False
+        assert self._detect(candidate_gap_cp=120, prev_context=prev) is True
+
+    @pytest.mark.parametrize("side,sign", [(chess.WHITE, 1), (chess.BLACK, -1)])
+    def test_finding_mate_is_great_even_when_winning(self, side, sign):
+        """Scores are white-POV, so Black's own mate is negative."""
+        moves = list(chess.Board().legal_moves)
+
+        def is_great(mate_in, win_pct):
+            return self._detect(side=side, win_pct_before=win_pct, candidates=[
+                CandidateMove(move=moves[0], score_cp=None, mate_in=mate_in, pv=[moves[0]]),
+                CandidateMove(move=moves[1], score_cp=400 * sign, mate_in=None, pv=[moves[1]]),
+            ])
+
+        mover_wins = 1.0 if side == chess.WHITE else 0.0
+        assert is_great(3 * sign, mover_wins) is True
+        assert is_great(-3 * sign, 1 - mover_wins) is False
+
+
 # ===========================================================================
 # Special Moves — Miss
 # ===========================================================================
@@ -660,17 +620,13 @@ class TestMissDetection:
         )
         assert result is True
 
-    def test_miss_no_opponent_mistake(self):
-        """Opponent played fine → no miss possible."""
-        prev = self._make_prev_context(ep_loss=0.03)  # opponent played well
-        result = detect_miss(
-            prev_context=prev,
-            best_win_pct=0.80,
-            played_win_pct=0.50,
-            ep_loss=0.05,
-            elo=2000,
-        )
-        assert result is False
+    @pytest.mark.parametrize("prev_ep_loss", [0.03, None])
+    def test_miss_no_opponent_mistake(self, prev_ep_loss):
+        """Same slip as test_miss_positive, but the opponent hadn't erred."""
+        assert detect_miss(
+            prev_context=self._make_prev_context(ep_loss=prev_ep_loss),
+            best_win_pct=0.80, played_win_pct=0.50, ep_loss=0.10, elo=2000,
+        ) is False
 
     def test_miss_detects_opportunity_even_for_large_ep_loss(self):
         """detect_miss only detects missed opportunities; label priority is handled upstream."""
@@ -692,18 +648,6 @@ class TestMissDetection:
             best_win_pct=0.80,
             played_win_pct=0.75,  # still winning
             ep_loss=0.02,
-            elo=2000,
-        )
-        assert result is False
-
-    def test_miss_no_prev_ep_loss(self):
-        """If prev_context has no ep_loss, no miss detection."""
-        prev = self._make_prev_context(ep_loss=None)
-        result = detect_miss(
-            prev_context=prev,
-            best_win_pct=0.80,
-            played_win_pct=0.50,
-            ep_loss=0.05,
             elo=2000,
         )
         assert result is False
@@ -1179,10 +1123,9 @@ class TestContextAssemblerEP:
 
         ctx = ContextAssembler().assemble(board, result, played_move=played_move)
 
-        assert ctx.win_pct_after is not None
-        assert ctx.ep_loss is not None
+        assert ctx.ep_loss == pytest.approx(ctx.win_pct_before - ctx.win_pct_after)
         assert ctx.played_move_cp_loss == 90
-        assert ctx.cp_loss_label != "unknown"
+        assert ctx.cp_loss_label == "inaccuracy"
 
     def test_pv_end_lifts_out_of_top_window_play_using_played_drift(self):
         """Rank-4+ exact-eval plays should use their own PV-end drift as severity."""
@@ -1453,3 +1396,47 @@ class TestContextAssemblerEP:
 
         assert ctx.ep_loss == 0.0
         assert ctx.cp_loss_label == "best"
+
+    def test_headline_eval_decides_the_label(self):
+        """The server's separate MultiPV-1 eval overrides the candidates' scores."""
+        board = chess.Board()
+        best, played = list(board.legal_moves)[:2]
+
+        def cand(move, cp):
+            return CandidateMove(move=move, score_cp=cp, mate_in=None, pv=[move])
+
+        result = EngineResult(
+            fen=board.fen(), depth=20, candidates=[cand(best, 30), cand(played, 20)],
+        )
+        def assemble(**headline):
+            return ContextAssembler().assemble(board, result, played, **headline)
+
+        assert assemble().cp_loss_label == "excellent"
+        worse_after = assemble(headline_best=cand(best, 30), headline_played=cand(played, -90))
+        better_before = assemble(headline_best=cand(best, 140), headline_played=cand(played, 20))
+        assert worse_after.cp_loss_label == better_before.cp_loss_label == "mistake"
+        assert worse_after.played_move_cp_loss == 10  # raw loss stays on the candidates
+
+    def test_low_elo_needs_a_closer_move_for_excellent(self):
+        result = make_result([(20, None), (0, None)])
+        played = result.candidates[1].move
+        labels = [
+            ContextAssembler().assemble(chess.Board(), result, played, player_elo=elo).cp_loss_label
+            for elo in (740, 760)
+        ]
+        assert labels == ["good", "excellent"]
+
+    @pytest.mark.parametrize("refutation,label", [
+        ([], "mistake"),  # large EP loss but nothing concrete: not a blunder
+        (["Nf2+", "Kg2", "Nxd1"], "blunder"),  # the fork wins the rook
+    ])
+    def test_large_loss_is_a_blunder_only_with_concrete_damage(self, refutation, label):
+        board = chess.Board("6k1/8/8/8/6n1/8/P7/3R3K w - - 0 1")
+        best, played = board.parse_san("Kg2"), board.parse_san("a3")
+        line = board.copy()
+        pv = [line.push_san(san) for san in ("a3", *refutation)]
+        result = EngineResult(fen=board.fen(), depth=20, candidates=[
+            CandidateMove(move=best, score_cp=200, mate_in=None, pv=[best]),
+            CandidateMove(move=played, score_cp=-100, mate_in=None, pv=pv),
+        ])
+        assert ContextAssembler().assemble(board, result, played).cp_loss_label == label
